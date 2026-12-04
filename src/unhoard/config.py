@@ -42,7 +42,13 @@ DEFAULTS: dict[str, dict[str, Any]] = {
                 "mcp_servers": [], "mcp_tools": [], "commands": [], "repo_commits": 15, "max_chars": 12000,
                 "command_timeout": 30},
     "queue": {"daily_cards": 3, "later_days": 3},
-    "launch": {"adapter": "auto"},
+    "launch": {
+        "adapter": "auto",
+        "auto_launch": False,
+        "auto_launch_priorities": ["urgent", "high"],
+        "auto_launch_max_per_run": 1,
+        "auto_launch_max_running": 2,
+    },
     "omnigent": {
         "api": "http://127.0.0.1:6767",
         "agent_id": "",
@@ -230,6 +236,8 @@ class Config:
             ("context", "repo_commits"): int, ("context", "max_chars"): int, ("context", "command_timeout"): int,
             ("queue", "daily_cards"): int, ("queue", "later_days"): int, ("server", "port"): int,
             ("server", "allowed_hosts"): list, ("server", "require_tailscale_identity"): bool,
+            ("launch", "auto_launch"): bool, ("launch", "auto_launch_priorities"): list,
+            ("launch", "auto_launch_max_per_run"): int, ("launch", "auto_launch_max_running"): int,
         }
         for (section, key), kind in expect.items():
             value = self.get(section, key)
@@ -261,6 +269,15 @@ class Config:
             problems.append('[enrich] agent must be "claude" or "codex" (or empty to use read_command / relate_command)')
         if self.get("launch", "adapter") not in ("", "auto", "print", "command", "omnigent"):  # "" means auto
             problems.append("[launch] adapter must be auto, print, command or omnigent")
+        auto_prios = self.get("launch", "auto_launch_priorities")
+        if isinstance(auto_prios, list):
+            bad_prios = [p for p in auto_prios if not isinstance(p, str) or p.lower() not in ("urgent", "high", "medium", "low")]
+            if bad_prios:
+                problems.append("[launch] auto_launch_priorities entries must be urgent, high, medium or low")
+        for key in ("auto_launch_max_per_run", "auto_launch_max_running"):
+            val = self.get("launch", key)
+            if isinstance(val, int) and not isinstance(val, bool) and val < 0:
+                problems.append(f"[launch] {key} must be >= 0")
         return problems
 
 
@@ -341,6 +358,11 @@ later_days = 3
 # auto: an Omnigent session when Omnigent is running and an agent_id is chosen below, else show the brief
 # print: show the brief   command: pipe it to a program   omnigent: always create an Omnigent session
 adapter = {adapter}
+# Opt-in: automatically launch matching proposed tasks after `unhoard enrich` (off by default).
+# auto_launch = false
+# auto_launch_priorities = ["urgent", "high"]
+# auto_launch_max_per_run = 1
+# auto_launch_max_running = 2
 
 [omnigent]
 api = "http://127.0.0.1:6767"

@@ -7,6 +7,19 @@ All notable changes to unhoard are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-04
+
+### Added
+- Opt-in automatic task launch after enrichment (`[launch] auto_launch = true`, `auto_launch_priorities`,
+  `auto_launch_max_per_run`, `auto_launch_max_running`, plus `unhoard enrich --auto-launch` / `--no-auto-launch`),
+  with a concurrency check against running Omnigent sessions so hosts are never overloaded.
+
+### Fixed
+- Both enrichment prompts now state explicit character bounds, and slightly over-length prose fields (`summary`,
+  `why_saved`, `link_summary`, `title`, `brief`) are trimmed cleanly on a word boundary instead of failing the
+  bookmark (extreme runaway payloads over 2x the limit are still rejected).
+- `unhoard enrich --retry-errors` now processes fresh `pending` bookmarks before retrying older `error` rows.
+
 ## [0.1.3] - 2026-11-26
 
 ### Fixed
@@ -51,7 +64,8 @@ First release: your agent turns saved X bookmarks into a short queue of tasks, a
   command you choose, or shows it.
 - `uvx unhoard try` shows the page with fictional sample cards and touches none of your data.
 
-[Unreleased]: https://github.com/vicennial/unhoard/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/vicennial/unhoard/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/vicennial/unhoard/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/vicennial/unhoard/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/vicennial/unhoard/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/vicennial/unhoard/compare/v0.1.0...v0.1.1

@@ -124,6 +124,16 @@ class OmnigentLauncher:
             folder.mkdir(exist_ok=True)
             body["workspace"] = str(folder)
 
+    def running_sessions_count(self) -> int | None:
+        """Count currently running sessions on Omnigent so auto-launch respects host capacity."""
+        from . import LaunchError
+        api = str(self.config.get("api") or "http://127.0.0.1:6767").rstrip("/")
+        try:
+            listed = self._call(api, "GET", "/v1/sessions?limit=50").get("data") or []
+        except LaunchError:
+            return None
+        return sum(1 for item in listed if isinstance(item, dict) and item.get("status") == "running")
+
     def _delete_session(self, api: str, session_id: str) -> bool:
         """Delete an empty session after a failed first message; retry briefly across transient restarts."""
         from . import LaunchError

@@ -198,3 +198,54 @@ def decide(db: sqlite3.Connection, action_id: str, decision: str, note: str = ""
         if isinstance(result.get(key), str):
             out[name] = result[key]
     return out
+
+
+def auto_launch_open(db: sqlite3.Connection, *, priorities: tuple[str, ...] | list[str],
+                     max_per_run: int, launcher: Launcher, max_running: int = 2,
+                     now: dt.datetime | None = None) -> dict:
+    """Automatically Go up to ``max_per_run`` highest-ranked open cards matching ``priorities``.
+
+    Skips tweets that already have an accepted/launched task, and skips launching when the target
+    adapter reports ``max_running`` or more currently running sessions.
+    """
+    from .launch import LaunchError
+    allowed = {str(p).lower() for p in priorities if isinstance(p, str)}
+    limit = max(0, int(max_per_run))
+    cap_running = max(0, int(max_running))
+    if not allowed or limit == 0:
+        return {"launched": [], "errors": [], "skipped": None}
+
+    running_fn = getattr(launcher, "running_sessions_count", None)
+    running = running_fn() if (callable(running_fn) and cap_running > 0) else None
+    if running is not None and running >= cap_running:
+        return {"launched": [], "errors": [], "skipped": "busy", "running": running}
+
+    already_launched_tweets = {
+        r[0] for r in db.execute("SELECT DISTINCT tweet_id FROM actions WHERE status='accepted'")
+    }
+    candidates = [
+        c for c in ranked(db, now)
+        if (c.get("priority") or "").lower() in allowed and c["tweet_id"] not in already_launched_tweets
+    ]
+    launched_rows: list[dict] = []
+    errors: list[dict] = []
+    for card in candidates:
+        if len(launched_rows) >= limit:
+            break
+        if cap_running > 0 and running is not None and (running + len(launched_rows)) >= cap_running:
+            break
+        if card["tweet_id"] in already_launched_tweets:
+            continue
+        try:
+            res = decide(db, card["action_id"], "go", launch=launcher, now=now)
+            already_launched_tweets.add(card["tweet_id"])
+            launched_rows.append({
+                "action_id": card["action_id"],
+                "title": card["title"],
+                "priority": card["priority"],
+                "launch_ref": res["launch_ref"],
+                "launch_status": res["launch_status"],
+            })
+        except (LaunchError, NotOpenError, ValueError, LookupError) as exc:
+            errors.append({"action_id": card["action_id"], "error": str(exc)})
+    return {"launched": launched_rows, "errors": errors, "skipped": None}
