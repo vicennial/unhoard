@@ -91,9 +91,9 @@ You know nothing about the reader and must not guess.
 {CLOSE}
 
 Reply with ONE JSON object and nothing else, in exactly this shape:
-{{"summary": "one-sentence summary of the post",
+{{"summary": "one-sentence summary of the post (at most {LIMITS['summary']} characters)",
   "topics": ["at most {MAX_TOPICS} short topic phrases, 1 to 4 words each"],
-  "link_summary": "what the linked page says in one or two sentences, or an empty string",
+  "link_summary": "what the linked page says in one or two sentences (at most {LIMITS['link_summary']} characters), or an empty string",
   "kind": "one of: {', '.join(KINDS)}"}}
 """
 
@@ -143,11 +143,11 @@ def build_relate_prompt(read: dict, context: str = "", folders: list | None = No
     return f"""You help someone turn their saved X posts (bookmarks) into action.
 
 A first step summarised one saved post. Decide two things.
-1. why_saved: why this person most likely saved it. One or two concrete sentences, no flattery.
+1. why_saved: why this person most likely saved it. One or two concrete sentences (at most {LIMITS['why_saved']} characters), no flattery.
    Say so when the post connects to the reader's actual work, and name that connection.
    Set confidence (0 to 1) to how sure you are about that guess.
 2. tasks: at most {max_tasks} concrete tasks they could hand to an AI agent right now. Each task needs a
-   short imperative title, a self-contained brief (scope, what "done" looks like, what is out of scope),
+   short imperative title (at most {LIMITS['title']} characters), a self-contained brief (at most {LIMITS['brief']} characters; scope, what "done" looks like, what is out of scope),
    a label and a priority (urgent, high, medium or low). {label_hint}Propose tasks that connect to the
    reader's real projects only when there is a real link. Zero tasks is a valid answer when the post is
    only interesting, not actionable. Never propose purchases, outreach, publishing or credential changes.
@@ -437,13 +437,27 @@ def extract_json(output: str) -> Any:
         raise EnrichmentError(f"agent output is not valid JSON: {exc.msg}") from exc
 
 
-def _text(value: Any, name: str, limit: int, allow_empty: bool = False) -> str:
+def _clamp_prose(text: str, limit: int) -> str:
+    """Trim slightly over-length prose on a word boundary so it fits ``limit`` cleanly."""
+    if len(text) <= limit:
+        return text
+    if limit <= 3:
+        return text[:limit]
+    cut = text[:limit - 3].rstrip()
+    if " " in cut and len(cut.rsplit(" ", 1)[0]) >= limit // 2:
+        cut = cut.rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return cut + "..."
+
+
+def _text(value: Any, name: str, limit: int, allow_empty: bool = False, clamp: bool = False) -> str:
     if not isinstance(value, str):
         raise EnrichmentError(f"{name} must be a string")
     clean = _CONTROL.sub("", value).strip()
     if not clean and not allow_empty:
         raise EnrichmentError(f"{name} must not be empty")
     if len(clean) > limit:
+        if clamp and len(clean) <= limit * 2:
+            return _clamp_prose(clean, limit)
         raise EnrichmentError(f"{name} is longer than {limit} characters")
     return clean
 
@@ -463,10 +477,10 @@ def validate_read(data: Any) -> dict:
     if not isinstance(kind, str):
         raise EnrichmentError("kind must be a string")
     kind = _CONTROL.sub("", kind).strip().lower()
-    return {"summary": _text(data.get("summary"), "summary", LIMITS["summary"]),
+    return {"summary": _text(data.get("summary"), "summary", LIMITS["summary"], clamp=True),
             "topics": clean_topics,
             "link_summary": _text("" if link is None else link, "link_summary", LIMITS["link_summary"],
-                                  allow_empty=True),
+                                  allow_empty=True, clamp=True),
             "kind": kind if kind in KINDS else "other"}
 
 
@@ -497,12 +511,12 @@ def validate(data: Any, max_tasks: int, summary: str | None = None, link_summary
         label = _text(task.get("label", ""), f"task {i} label", LIMITS["label"], allow_empty=True).lower()
         if label and not _LABEL.match(label):
             raise EnrichmentError(f"task {i} label has unsupported characters")
-        clean_tasks.append({"title": _text(task.get("title"), f"task {i} title", LIMITS["title"]),
-                            "brief": _text(task.get("brief"), f"task {i} brief", LIMITS["brief"]),
+        clean_tasks.append({"title": _text(task.get("title"), f"task {i} title", LIMITS["title"], clamp=True),
+                            "brief": _text(task.get("brief"), f"task {i} brief", LIMITS["brief"], clamp=True),
                             "label": label, "priority": priority})
-    return {"summary": summary if summary is not None else _text(data.get("summary"), "summary", LIMITS["summary"]),
+    return {"summary": summary if summary is not None else _text(data.get("summary"), "summary", LIMITS["summary"], clamp=True),
             "link_summary": link_summary or "",
-            "why_saved": _text(data.get("why_saved"), "why_saved", LIMITS["why_saved"]),
+            "why_saved": _text(data.get("why_saved"), "why_saved", LIMITS["why_saved"], clamp=True),
             "confidence": float(confidence), "tasks": clean_tasks}
 
 
@@ -585,7 +599,8 @@ def enrich_pending(db: sqlite3.Connection, cfg: Config, limit: int | None = None
     """Enrich bookmarks that have not been processed yet (newest first)."""
     states = ("pending", "error") if retry_errors else ("pending",)
     marks = ",".join("?" for _ in states)
-    sql = f"SELECT * FROM bookmarks WHERE state IN ({marks}) ORDER BY first_seen_at DESC, tweet_id DESC"
+    sql = (f"SELECT * FROM bookmarks WHERE state IN ({marks}) "
+           "ORDER BY CASE state WHEN 'pending' THEN 0 ELSE 1 END, first_seen_at DESC, tweet_id DESC")
     params: list[Any] = list(states)
     if limit:
         sql += " LIMIT ?"

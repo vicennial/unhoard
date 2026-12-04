@@ -198,6 +198,15 @@ def cmd_enrich(args: argparse.Namespace, cfg: Config) -> int:
     db = connect(cfg.paths)
     try:
         out = enrich.enrich_pending(db, cfg, limit=args.limit, retry_errors=args.retry_errors)
+        want_auto = args.auto_launch or (bool(cfg.get("launch", "auto_launch", False)) and not args.no_auto_launch)
+        if want_auto:
+            out["auto_launch"] = cards.auto_launch_open(
+                db,
+                priorities=list(cfg.get("launch", "auto_launch_priorities", ["urgent", "high"]) or []),
+                max_per_run=int(cfg.get("launch", "auto_launch_max_per_run", 1)),
+                max_running=int(cfg.get("launch", "auto_launch_max_running", 2)),
+                launcher=make_launcher(cfg),
+            )
     except enrich.EnrichmentError as exc:
         print(f"enrich: {exc}", file=sys.stderr)
         return 1
@@ -333,6 +342,7 @@ def cmd_status(_args: argparse.Namespace, cfg: Config) -> int:
                 "require_tailscale_identity": cfg.get("server", "require_tailscale_identity", True) is not False,
                 "launch_adapter": target.configured, "launch_target": target.effective,
                 "launch_target_reason": target.reason,
+                "auto_launch": bool(cfg.get("launch", "auto_launch", False)),
                 "counts": counts(db), "decided_today": cards.decided_today(db), "config_problems": cfg.problems}
     finally:
         db.close()
@@ -398,6 +408,11 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("enrich", help="have your agent write why-saved notes and tasks")
     s.add_argument("--limit", type=int, help="process at most this many bookmarks")
     s.add_argument("--retry-errors", action="store_true", help="also retry bookmarks that failed before")
+    ag = s.add_mutually_exclusive_group()
+    ag.add_argument("--auto-launch", action="store_true",
+                    help="automatically launch matching open tasks after enrichment")
+    ag.add_argument("--no-auto-launch", action="store_true",
+                    help="skip automatic launching even when [launch] auto_launch = true")
     s.set_defaults(func=cmd_enrich)
 
     s = sub.add_parser("next", help="show the best open card")

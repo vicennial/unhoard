@@ -101,6 +101,14 @@ class AutoLauncher:
     def __init__(self, cfg: Config):
         self.cfg = cfg
 
+    def running_sessions_count(self) -> int | None:
+        target = resolve_target(self.cfg)
+        if target.effective != "omnigent":
+            return None
+        launcher = _build("omnigent", self.cfg)
+        fn = getattr(launcher, "running_sessions_count", None)
+        return fn() if callable(fn) else None
+
     def __call__(self, card: dict, note: str = "", expect: str | None = None) -> dict:
         target = resolve_target(self.cfg)
         if expect and expect != target.effective:

@@ -95,14 +95,27 @@ class ValidateTests(unittest.TestCase):
         cases = [
             [], {"summary": "s"}, self.good(confidence=True), self.good(confidence=1.5), self.good(confidence=-0.1),
             self.good(confidence="0.5"), self.good(confidence=float("nan")), self.good(summary=""),
-            self.good(summary=5), self.good(why_saved="x" * 601), self.good(tasks="none"), self.good(tasks=[t] * 4),
+            self.good(summary=5), self.good(why_saved="x" * 1201), self.good(tasks="none"), self.good(tasks=[t] * 4),
             self.good(tasks=["x"]), self.good(tasks=[{**t, "priority": "asap"}]), self.good(tasks=[{**t, "title": ""}]),
-            self.good(tasks=[{**t, "brief": None}]), self.good(tasks=[{**t, "title": "x" * 121}]),
-            self.good(tasks=[{**t, "label": "<script>"}]), self.good(tasks=[{**t, "brief": "x" * 2001}]),
+            self.good(tasks=[{**t, "brief": None}]), self.good(tasks=[{**t, "title": "x" * 241}]),
+            self.good(tasks=[{**t, "label": "<script>"}]), self.good(tasks=[{**t, "brief": "x" * 4001}]),
         ]
         for case in cases:
             with self.assertRaises(enrich.EnrichmentError, msg=str(case)[:80]):
                 enrich.validate(case, 3)
+
+    def test_clamps_moderately_overlength_prose_on_word_boundary(self):
+        long_why = ("word " * 140).strip()  # ~700 chars (> 600, <= 1200)
+        long_title = ("alpha " * 25).strip()  # ~150 chars (> 120, <= 240)
+        long_brief = ("detail " * 320).strip()  # ~2240 chars (> 2000, <= 4000)
+        out = enrich.validate(self.good(
+            why_saved=long_why,
+            tasks=[{"title": long_title, "brief": long_brief, "label": "work", "priority": "high"}],
+        ), 3)
+        self.assertLessEqual(len(out["why_saved"]), 600)
+        self.assertTrue(out["why_saved"].endswith("..."))
+        self.assertLessEqual(len(out["tasks"][0]["title"]), 120)
+        self.assertLessEqual(len(out["tasks"][0]["brief"]), 2000)
 
     def test_control_characters_are_stripped(self):
         out = enrich.validate(self.good(summary="a\x00b\x1b[31m"), 3)
@@ -126,13 +139,20 @@ class ValidateReadTests(unittest.TestCase):
         self.assertEqual((out["link_summary"], out["kind"]), ("", "other"))
 
     def test_rejects_bad_shapes(self):
-        cases = [[], {}, self.good(summary=""), self.good(summary="x" * 601), self.good(topics="ci"),
+        cases = [[], {}, self.good(summary=""), self.good(summary="x" * 1201), self.good(topics="ci"),
                  self.good(topics=["x"] * 9), self.good(topics=["ok", 5]), self.good(topics=[""]),
-                 self.good(topics=["x" * 61]), self.good(link_summary=5), self.good(link_summary="x" * 801),
+                 self.good(topics=["x" * 61]), self.good(link_summary=5), self.good(link_summary="x" * 1601),
                  self.good(kind=None)]
         for case in cases:
             with self.assertRaises(enrich.EnrichmentError, msg=str(case)[:80]):
                 enrich.validate_read(case)
+
+    def test_clamps_moderately_overlength_read_prose(self):
+        out = enrich.validate_read(self.good(summary=("summary " * 90).strip(), link_summary=("link " * 180).strip()))
+        self.assertLessEqual(len(out["summary"]), 600)
+        self.assertTrue(out["summary"].endswith("..."))
+        self.assertLessEqual(len(out["link_summary"]), 800)
+        self.assertTrue(out["link_summary"].endswith("..."))
 
     def test_control_characters_are_stripped(self):
         out = enrich.validate_read(self.good(summary="a\x00b\x1b[31m", topics=["t\x07"]))
