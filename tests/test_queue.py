@@ -48,6 +48,77 @@ class QueueTests(helpers.TempCase):
         self.assertEqual(self.row(HIGH)["status"], "skipped")
         self.assertEqual(out["status"], "skipped")
 
+    def test_record_failure_after_launch_keeps_ref_and_is_reported(self):
+        import http.client
+        import json
+        import threading
+        from unhoard.server import BookmarksServer, CSRF_HEADER
+        from unhoard.store import connect
+
+        def readonly_launcher(db):
+            def launch(card, note):
+                db.execute("PRAGMA query_only=ON")  # the task starts, then the database refuses the write
+                return {"ref": "sess_1", "status": "started"}
+            return launch
+
+        # auto_launch_open reports it in errors[] instead of crashing the enrich run.
+        out = cq.auto_launch_open(self.db, priorities=["low"], max_per_run=1, max_running=0,
+                                  launcher=readonly_launcher(self.db), now=NOW)
+        self.db.execute("PRAGMA query_only=OFF")
+        self.assertEqual(out["launched"], [])
+        self.assertEqual(len(out["errors"]), 1)
+        self.assertEqual(out["errors"][0]["action_id"], LOW)
+        self.assertIn("sess_1", out["errors"][0]["error"])
+
+        with self.assertRaises(cq.LaunchRecordError) as caught:
+            cq.decide(self.db, HIGH, "go", launch=readonly_launcher(self.db), now=NOW)
+        self.assertEqual(caught.exception.ref, "sess_1")
+        self.db.execute("PRAGMA query_only=OFF")
+
+        # The server says the task started and gives its ref, never "back in the queue".
+        conns = []
+
+        def open_db():
+            conns.append(connect(self.paths))
+            return conns[-1]
+
+        server = BookmarksServer(0, open_db, lambda card, note: readonly_launcher(conns[-1])(card, note), 3, 3, True)
+        server.quiet = True
+        thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.02), daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            conn.request("POST", f"/api/cards/{MED}/decide", body=json.dumps({"decision": "go"}),
+                         headers={CSRF_HEADER: "1", "Content-Type": "application/json"})
+            resp = conn.getresponse()
+            body = resp.read().decode()
+            conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+        self.assertEqual(resp.status, 500)
+        self.assertIn("sess_1", body)
+        self.assertNotIn("back in the queue", body)
+
+    def test_auto_launch_stops_after_record_failure(self):
+        calls = []
+
+        def launch(card, note):
+            calls.append(card["action_id"])
+            self.db.execute("PRAGMA query_only=ON")
+            return {"ref": f"sess_{len(calls)}", "status": "started"}
+
+        out = cq.auto_launch_open(self.db, priorities=["high", "medium", "low"], max_per_run=3, max_running=0,
+                                  launcher=launch, now=NOW)
+        self.db.execute("PRAGMA query_only=OFF")
+        self.assertEqual(calls, [HIGH])  # the untracked task still counts: no further launches this run
+        self.assertEqual(out["launched"], [])
+        self.assertEqual(out["errors"], [{"action_id": HIGH, "error": out["errors"][0]["error"],
+                                          "launch_ref": "sess_1"}])
+        self.assertEqual(self.row(MED)["status"], "proposed")
+        self.assertEqual(self.row(LOW)["status"], "proposed")
+
     def test_go_starts_worker_with_note(self):
         seen = {}
 

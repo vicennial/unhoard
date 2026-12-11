@@ -134,6 +134,55 @@ class SyncTests(helpers.TempCase):
         self.assertEqual((out["seen"], out["complete"], out["truncated"]), (4, False, True))
         self.assertIsNone(get_meta(self.db, sync.CHECKPOINT_KEY))
 
+    def test_removed_checkpoint_bookmark_still_completes(self):
+        feed = [str(i) for i in range(30, 0, -1)]  # newest first, more than max_items
+
+        def stub(url, _token):
+            q = parse_qs(urlparse(url).query)
+            start = int((q.get("pagination_token") or ["0"])[0])
+            rows = feed[start:start + 10]
+            meta = {"next_token": str(start + 10)} if start + 10 < len(feed) else {}
+            return {"data": [{"id": i, "text": f"post {i}"} for i in rows], "meta": meta}
+
+        run = lambda: sync.sync(self.db, token=TOKEN, user_id="42", max_items=25, fetch=stub)
+        self.assertFalse(run()["complete"])  # 30 bookmarks, cap 25
+        set_meta(self.db, sync.CHECKPOINT_KEY, "30")  # an older database: one checkpoint id only
+        self.assertTrue(run()["complete"])
+        feed.remove("30")  # the user un-bookmarks the checkpoint tweet
+        feed.insert(0, "31")
+        out = run()
+        self.assertEqual((out["complete"], out["truncated"], out["inserted"]), (True, False, 1))
+        self.assertTrue(self.db.execute("SELECT 1 FROM bookmarks WHERE tweet_id='31'").fetchone())
+        self.assertEqual(get_meta(self.db, sync.CHECKPOINT_KEY), "31")
+        self.assertEqual(json.loads(get_meta(self.db, sync.CHECKPOINT_IDS_KEY))[:3], ["31", "29", "28"])
+        feed.insert(0, "32")
+        out = run()
+        self.assertEqual((out["complete"], out["pages"], out["inserted"]), (True, 1, 1))
+
+    def test_readded_old_bookmark_does_not_hide_new_ones(self):
+        feed = ["5", "4", "3"]
+        size = [10]
+
+        def stub(url, _token):
+            q = parse_qs(urlparse(url).query)
+            start = int((q.get("pagination_token") or ["0"])[0])
+            n = size[0]
+            meta = {"next_token": str(start + n)} if start + n < len(feed) else {}
+            return {"data": [{"id": i, "text": f"post {i}"} for i in feed[start:start + n]], "meta": meta}
+
+        run = lambda: sync.sync(self.db, token=TOKEN, user_id="42", fetch=stub)
+        self.assertTrue(run()["complete"])
+        feed[:] = ["4", "6", "5", "3"]  # new bookmark 6, then 4 removed and bookmarked again
+        out = run()
+        self.assertEqual((out["complete"], out["inserted"]), (True, 1))
+        self.assertTrue(self.db.execute("SELECT 1 FROM bookmarks WHERE tweet_id='6'").fetchone())
+        self.assertEqual(json.loads(get_meta(self.db, sync.CHECKPOINT_IDS_KEY)), ["4", "6", "5", "3"])
+        feed[:] = ["3", "7", "4", "6", "5"]  # the same across a page break, one row per page
+        size[0] = 1
+        out = run()
+        self.assertEqual((out["complete"], out["inserted"], out["pages"]), (True, 1, 4))
+        self.assertTrue(self.db.execute("SELECT 1 FROM bookmarks WHERE tweet_id='7'").fetchone())
+
     def test_looks_up_user_id_when_missing(self):
         with helpers.fake_http(x_responder(PAGES)) as (base, reqs):
             sync.sync(self.db, token=TOKEN, api_base=base + "/2")

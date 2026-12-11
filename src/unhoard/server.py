@@ -302,6 +302,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(409, {"ok": False, "message": str(exc)})
         except LookupError as exc:
             return self._json(404, {"ok": False, "message": str(exc)})
+        except cards.LaunchRecordError as exc:  # the task is running; the card is not back in the queue
+            return self._json(500, {"ok": False, "launch_ref": exc.ref, "message": str(exc)[:400]})
         except Exception as exc:  # launch failure: the card was rolled back to "proposed"
             return self._json(502, {"ok": False, "message": f"launch failed, the card is back in the queue: {str(exc)[:300]}"})
         finally:

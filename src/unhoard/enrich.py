@@ -651,7 +651,9 @@ def enrich_pending(db: sqlite3.Connection, cfg: Config, limit: int | None = None
            "AND (enrich_until IS NULL OR enrich_until<=?) "
            "ORDER BY CASE state WHEN 'pending' THEN 0 ELSE 1 END, first_seen_at DESC, tweet_id DESC")
     params: list[Any] = [*states, int(time.time())]
-    if limit:
+    if limit is not None:
+        if limit < 0:
+            raise EnrichmentError("limit must be zero or greater")
         sql += " LIMIT ?"
         params.append(int(limit))
     plan = command_plan(cfg)  # raises before anything runs if the relate pass could reach the network

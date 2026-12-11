@@ -11,7 +11,7 @@ from argparse import Namespace
 from pathlib import Path
 from unittest import mock
 
-from unhoard import cli, omnigent_detect
+from unhoard import cli, enrich, omnigent_detect
 
 AGENT = str(Path(__file__).resolve().parent / "fake_agent.py")
 
@@ -128,6 +128,32 @@ class FlowTests(CliCase):
         info = json.loads(self.run_cli("status")[1])
         self.assertTrue(any("refusing to start" in w for w in info["enrich_warnings"]))
         self.assertEqual((info["counts"]["pending"], info["counts"]["errors"]), (3, 0))
+
+    def test_enrich_limit_with_pending_and_failed_bookmarks(self):
+        self.write_config(f'[enrich]\ncommand = [{json.dumps(sys.executable)}, {json.dumps(AGENT)}, "ok"]\n')
+        self.db.executemany(
+            """INSERT INTO bookmarks(tweet_id, text, first_seen_at, last_seen_at, source_url, raw_json, state)
+               VALUES (?, 'post', '2026-10-01', '2026-10-01', 'https://example.com', '{}', ?)""",
+            [("1", "pending"), ("2", "pending"), ("3", "error"), ("4", "error")])
+        self.db.commit()
+        query = "SELECT * FROM bookmarks ORDER BY tweet_id"
+        before = self.db.execute(query).fetchall()
+        with mock.patch.object(enrich, "run_agent", wraps=enrich.run_agent) as agent:
+            for flags in ([], ["--retry-errors"]):
+                code, out, _ = self.run_cli("enrich", "--limit", "0", *flags)
+                agent.assert_not_called()
+                self.assertEqual((code, json.loads(out)["enriched"]), (0, 0))
+                self.assertEqual(self.db.execute(query).fetchall(), before)
+
+            code, out, _ = self.run_cli("enrich", "--retry-errors", "--limit", "3")
+            self.assertEqual((code, json.loads(out)["enriched"], agent.call_count), (0, 3, 6))
+            code, out, _ = self.run_cli("enrich", "--retry-errors")
+            self.assertEqual((code, json.loads(out)["enriched"], agent.call_count), (0, 1, 8))
+
+    def test_enrich_limit_rejects_negative_values(self):
+        with self.assertRaises(SystemExit) as exc, contextlib.redirect_stderr(io.StringIO()):
+            cli.build_parser().parse_args(["enrich", "--limit", "-1"])
+        self.assertEqual(exc.exception.code, 2)
 
     def test_sync_from_file_enrich_next_decide(self):
         self.write_config(f'[enrich]\ncommand = [{json.dumps(sys.executable)}, {json.dumps(AGENT)}, "ok"]\n')

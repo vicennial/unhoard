@@ -22,7 +22,9 @@ from .store import get_meta, set_meta, timestamp
 
 DEFAULT_API = "https://api.x.com/2"
 PAGE_SIZE = 100
-CHECKPOINT_KEY = "sync_checkpoint_tweet_id"
+CHECKPOINT_KEY = "sync_checkpoint_tweet_id"  # newest tweet id of the last complete run
+CHECKPOINT_IDS_KEY = "sync_checkpoint_tweet_ids"  # JSON list: the newest CHECKPOINT_DEPTH ids of that run
+CHECKPOINT_DEPTH = 20  # a run can stop at any of these, so un-bookmarking the newest one does not stall sync
 USER_ID_KEY = "x_user_id"
 
 TWEET_FIELDS = "created_at,author_id,attachments,note_tweet,entities,public_metrics"
@@ -207,20 +209,58 @@ def ingest_payload(db: sqlite3.Connection, payload: dict, stop_at: str | None = 
     return {"seen": seen, "inserted": inserted, "hit_checkpoint": hit}
 
 
+def _checkpoint_ids(db: sqlite3.Connection) -> list[str]:
+    """The stored checkpoint ids, newest first. Falls back to the single id that older databases kept."""
+    try:
+        ids = json.loads(get_meta(db, CHECKPOINT_IDS_KEY) or "[]")
+    except json.JSONDecodeError:
+        ids = []
+    ids = [str(i) for i in ids if _ID.fullmatch(str(i))] if isinstance(ids, list) else []
+    single = get_meta(db, CHECKPOINT_KEY)
+    if single and _ID.fullmatch(single) and single not in ids:
+        ids.insert(0, single)
+    return ids
+
+
+def _stop_row(ids: list[str], order: dict[str, int], before: str | None) -> int | None:
+    """Index in ``ids`` (one page, newest first) where an incremental run may stop, or None.
+
+    A remembered id alone is not proof: a bookmark removed and added again moves to the top, above
+    newer bookmarks. So a run stops at a remembered id only when its neighbour confirms it is still
+    in place: the next row is a remembered id further down the old order (or, across a page
+    break, the row before is one further up). A lone remembered id counts only when it is the
+    single id an older database kept.
+    """
+    for k, tid in enumerate(ids):
+        i = order.get(tid)
+        if i is None:
+            continue
+        prev = ids[k - 1] if k else before
+        nxt = ids[k + 1] if k + 1 < len(ids) else None
+        if len(order) == 1 or order.get(nxt, -1) > i or -1 < order.get(prev, len(order)) < i:
+            return k
+    return None
+
+
 def sync(db: sqlite3.Connection, *, token: str, user_id: str = "", api_base: str = DEFAULT_API,
          max_items: int = 500, full: bool = False, fetch: Fetch = fetch_json) -> dict[str, Any]:
     """Pull bookmarks newest-first until the last known checkpoint (or ``max_items``).
 
-    The checkpoint (newest tweet id of the last *complete* run) only advances
-    when the run reached the end of the list or the old checkpoint, so a run cut
-    short by ``max_items`` or an error never skips older unseen bookmarks.
+    The checkpoint (the newest ``CHECKPOINT_DEPTH`` tweet ids of the last *complete* run) only
+    advances when the run reached the end of the list or one of those ids, so a run cut
+    short by ``max_items`` or an error never skips older unseen bookmarks. Keeping several
+    ids means removing the newest bookmark does not leave every later run unable to finish.
     """
     if not token:
         raise SyncError(NO_TOKEN)
     user_id = user_id or get_meta(db, USER_ID_KEY) or whoami(api_base, token, fetch)
-    checkpoint = None if full else get_meta(db, CHECKPOINT_KEY)
+    previous = _checkpoint_ids(db)
+    order = {} if full else {tid: i for i, tid in enumerate(previous)}
+    before: str | None = None  # last row of the previous page
     seen = inserted = pages = 0
     newest: str | None = None
+    stop_id: str | None = None
+    fresh: list[str] = []
     complete = False
     cursor: str | None = None
     while True:
@@ -237,15 +277,24 @@ def sync(db: sqlite3.Connection, *, token: str, user_id: str = "", api_base: str
             raise SyncError("X API returned errors on a bookmark page. Checkpoint unchanged. Retry sync later.")
         if newest is None and rows:
             newest = str(rows[0].get("id"))
+        ids = [str(t.get("id", "")) for t in rows]
+        stop = _stop_row(ids, order, before)
+        before = ids[-1] if ids else before
         room = max_items - seen
         cut = len(rows) > room  # honour the cap exactly
         if cut:
             payload = {**payload, "data": rows[:room]}
         if pages == 1:  # Commit with the page so the fetch never holds the writer lock.
             set_meta(db, USER_ID_KEY, user_id)
-        result = ingest_payload(db, payload, stop_at=checkpoint)
+        stop_id = ids[stop] if stop is not None and stop < room else None
+        result = ingest_payload(db, payload, stop_at=stop_id)
         seen += result["seen"]
         inserted += result["inserted"]
+        # The newest rows on the pages read. Rows below a confirmed stop are older bookmarks still in
+        # place, so they are safe to remember too; that fills the list when an older database had one id.
+        for tid in ids if stop_id else ids[:room]:
+            if len(fresh) < CHECKPOINT_DEPTH and _ID.fullmatch(tid) and tid not in fresh:
+                fresh.append(tid)
         if cut and not result["hit_checkpoint"]:
             break  # rows were left unread: not a complete run
         if result["hit_checkpoint"]:
@@ -258,6 +307,11 @@ def sync(db: sqlite3.Connection, *, token: str, user_id: str = "", api_base: str
         if seen >= max_items:
             break
     if complete and newest:
+        keep = list(fresh)
+        if stop_id:  # the remembered ids below the stop row are still in place, in that order
+            keep += [t for t in previous[order[stop_id] + 1:] if t not in fresh]
+        keep = keep[:CHECKPOINT_DEPTH]
         set_meta(db, CHECKPOINT_KEY, newest)
+        set_meta(db, CHECKPOINT_IDS_KEY, json.dumps(keep or [newest]))
     db.commit()
     return {"seen": seen, "inserted": inserted, "pages": pages, "complete": complete, "truncated": not complete}
