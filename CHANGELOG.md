@@ -15,6 +15,16 @@ All notable changes to unhoard are listed here. The format follows
 - Preserve Omnigent sessions when first-message delivery is uncertain instead of deleting potentially live sessions.
 - Prevent partial X API responses from advancing the incremental sync checkpoint.
 - Claim pending bookmarks atomically before running paid enrichment passes so concurrent enrichers cannot double-spend.
+- Sync no longer gets stuck reading `max_items` posts with `truncated=true` on every run after you un-bookmark
+  the newest post it last saw: it now remembers the newest 20 ids of the last complete run and stops at one of them
+  once the next post confirms it is still in place, so a re-bookmarked older post never hides newer ones.
+- If a task starts but its reference cannot be saved on the card (for example, the database is locked), Go
+  retries briefly, then reports the started session or process instead of saying the card is back in the queue.
+  Auto-launch records this as an error and launches nothing more in that run, instead of stopping `unhoard enrich`.
+- Automatic launch no longer ignores `auto_launch_max_running` when Omnigent's session list fails, times out or
+  returns a malformed reply: nothing is started and the run reports `skipped: "capacity_unavailable"`.
+- `unhoard enrich --limit 0` now processes no bookmarks, and negative limits are rejected.
+- Only the TOML boolean `true` enables automatic launching in configuration. `status` now reports the same setting.
 
 ## [0.1.4] - 2026-12-04
 

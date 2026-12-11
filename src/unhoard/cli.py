@@ -198,7 +198,7 @@ def cmd_enrich(args: argparse.Namespace, cfg: Config) -> int:
     db = connect(cfg.paths)
     try:
         out = enrich.enrich_pending(db, cfg, limit=args.limit, retry_errors=args.retry_errors)
-        want_auto = args.auto_launch or (bool(cfg.get("launch", "auto_launch", False)) and not args.no_auto_launch)
+        want_auto = args.auto_launch or (cfg.get("launch", "auto_launch", False) is True and not args.no_auto_launch)
         if want_auto:
             out["auto_launch"] = cards.auto_launch_open(
                 db,
@@ -214,6 +214,8 @@ def cmd_enrich(args: argparse.Namespace, cfg: Config) -> int:
         db.close()
     for warning in out.get("warnings", []):
         print(f"WARNING: {warning}", file=sys.stderr)
+    for err in (out.get("auto_launch") or {}).get("errors", []):
+        print(f"WARNING: auto-launch: {err['error']}", file=sys.stderr)
     print(json.dumps(out))
     return 1 if out["errors"] and not out["enriched"] else 0
 
@@ -342,7 +344,7 @@ def cmd_status(_args: argparse.Namespace, cfg: Config) -> int:
                 "require_tailscale_identity": cfg.get("server", "require_tailscale_identity", True) is not False,
                 "launch_adapter": target.configured, "launch_target": target.effective,
                 "launch_target_reason": target.reason,
-                "auto_launch": bool(cfg.get("launch", "auto_launch", False)),
+                "auto_launch": cfg.get("launch", "auto_launch", False) is True,
                 "counts": counts(db), "decided_today": cards.decided_today(db), "config_problems": cfg.problems}
     finally:
         db.close()
@@ -358,6 +360,13 @@ def cmd_demo(_args: argparse.Namespace, cfg: Config) -> int:
     finally:
         db.close()
     return 0
+
+
+def _nonnegative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be zero or greater")
+    return number
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -406,7 +415,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_logout)
 
     s = sub.add_parser("enrich", help="have your agent write why-saved notes and tasks")
-    s.add_argument("--limit", type=int, help="process at most this many bookmarks")
+    s.add_argument("--limit", type=_nonnegative_int, metavar="N",
+                   help="process at most N bookmarks (zero skips enrichment, default: unlimited)")
     s.add_argument("--retry-errors", action="store_true", help="also retry bookmarks that failed before")
     ag = s.add_mutually_exclusive_group()
     ag.add_argument("--auto-launch", action="store_true",

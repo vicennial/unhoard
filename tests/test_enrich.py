@@ -192,6 +192,10 @@ class EnrichFlowTests(helpers.TempCase):
         return self.config(enrich={"read_command": [sys.executable, AGENT, read],
                                    "relate_command": [sys.executable, AGENT, mode], "max_tasks": 3, **enrich_over})
 
+    def test_enrich_limit_rejects_negative_values_before_running_agent(self):
+        with self.assertRaisesRegex(enrich.EnrichmentError, "limit"):
+            enrich.enrich_pending(self.db, self.cfg("ok"), limit=-1, runner=lambda *args: self.fail("agent ran"))
+
     def test_end_to_end_with_fake_agent(self):
         out = enrich.enrich_pending(self.db, self.cfg("ok"))
         self.assertEqual((out["enriched"], out["tasks"], out["errors"]), (3, 6, []))

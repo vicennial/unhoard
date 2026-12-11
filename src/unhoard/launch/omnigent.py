@@ -127,13 +127,18 @@ class OmnigentLauncher:
             body["workspace"] = str(folder)
 
     def running_sessions_count(self) -> int | None:
-        """Count currently running sessions on Omnigent so auto-launch respects host capacity."""
-        from . import LaunchError
+        """Count currently running sessions on Omnigent so auto-launch respects host capacity.
+
+        Raises ``CapacityUnavailable`` when the list cannot be read or is malformed, so a cap is never skipped."""
+        from . import CapacityUnavailable, LaunchError
         api = str(self.config.get("api") or "http://127.0.0.1:6767").rstrip("/")
         try:
-            listed = self._call(api, "GET", "/v1/sessions?limit=50").get("data") or []
-        except LaunchError:
-            return None
+            reply = self._call(api, "GET", "/v1/sessions?limit=50")
+        except LaunchError as exc:
+            raise CapacityUnavailable(f"could not count running Omnigent sessions: {exc}") from exc
+        listed = reply.get("data") if isinstance(reply, dict) else None
+        if not isinstance(listed, list):
+            raise CapacityUnavailable("could not count running Omnigent sessions: the session list was malformed")
         return sum(1 for item in listed if isinstance(item, dict) and item.get("status") == "running")
 
     def _delete_session(self, api: str, session_id: str) -> bool:

@@ -10,6 +10,7 @@ import datetime as dt
 import functools
 import re
 import sqlite3
+import time
 from typing import Callable
 
 from .launch import TargetChanged
@@ -24,6 +25,14 @@ ACTION_ID_RE = re.compile(r"^BMK-[0-9A-F]{8}$")
 MAX_NOTE = 4000
 
 Launcher = Callable[[dict, str], dict]
+
+
+class LaunchRecordError(RuntimeError):
+    """The task started, but its ref could not be saved on the card. The card is not back in the queue."""
+
+    def __init__(self, ref: str, cause: BaseException):
+        super().__init__(f"started {ref} but could not record it: {cause}")
+        self.ref = ref
 
 CARD_SQL = """
 SELECT a.action_id, a.title, a.brief, a.label, a.priority, a.created_at, a.snoozed_until,
@@ -193,8 +202,22 @@ def decide(db: sqlite3.Connection, action_id: str, decision: str, note: str = ""
         raise
     status = str(result.get("status") or "started")
     warning = result.get("message") if status == "delivery_unknown" else None
-    update("UPDATE actions SET launch_ref=?, launch_status=?, launch_error=?, card_decided_at=? WHERE action_id=?",
-           (ref, status, warning, stamp, action_id))
+    # The task is already running: never report this as a failed launch. Retry briefly if the database is locked,
+    # then surface the ref so the user can find the task.
+    for attempt in range(5):
+        try:
+            update("UPDATE actions SET launch_ref=?, launch_status=?, launch_error=?, card_decided_at=? WHERE action_id=?",
+                   (ref, status, warning, stamp, action_id))
+            break
+        except sqlite3.Error as exc:
+            try:
+                db.rollback()
+            except sqlite3.Error:
+                pass
+            if attempt < 4 and "locked" in str(exc).lower():
+                time.sleep(0.2 * (attempt + 1))
+                continue
+            raise LaunchRecordError(ref, exc) from exc
     out = {"ok": True, "action_id": action_id, "status": "accepted", "launch_ref": ref, "launch_status": status}
     if status == "delivery_unknown":
         out.update(message=warning, retryable=False)
@@ -210,9 +233,9 @@ def auto_launch_open(db: sqlite3.Connection, *, priorities: tuple[str, ...] | li
     """Automatically Go up to ``max_per_run`` highest-ranked open cards matching ``priorities``.
 
     Skips tweets that already have an accepted/launched task, and skips launching when the target
-    adapter reports ``max_running`` or more currently running sessions.
+    adapter reports ``max_running`` or more currently running sessions, or when that count cannot be measured.
     """
-    from .launch import AutoLauncher, LaunchError, resolve_target
+    from .launch import AutoLauncher, CapacityUnavailable, LaunchError, resolve_target
     from .launch.printer import PrintLauncher
     allowed = {str(p).lower() for p in priorities if isinstance(p, str)}
     limit = max(0, int(max_per_run))
@@ -233,7 +256,11 @@ def auto_launch_open(db: sqlite3.Connection, *, priorities: tuple[str, ...] | li
         running_fn = getattr(launcher.func, "running_sessions_count", None)
     else:
         running_fn = getattr(launcher, "running_sessions_count", None)
-    running = running_fn() if (callable(running_fn) and cap_running > 0) else None
+    try:
+        running = running_fn() if (callable(running_fn) and cap_running > 0) else None
+    except CapacityUnavailable as exc:  # a cap is set but cannot be checked: start nothing rather than overload
+        return {"launched": [], "errors": [{"action_id": None, "error": str(exc)}],
+                "skipped": "capacity_unavailable"}
     if running is not None and running >= cap_running:
         return {"launched": [], "errors": [], "skipped": "busy", "running": running}
 
@@ -264,6 +291,11 @@ def auto_launch_open(db: sqlite3.Connection, *, priorities: tuple[str, ...] | li
                 "launch_status": res["launch_status"],
                 **({"message": res["message"]} if "message" in res else {}),
             })
+        except LaunchRecordError as exc:
+            # It started but is untracked, so it is not counted against max_per_run/max_running and the database
+            # cannot be trusted for the next card: stop this run.
+            errors.append({"action_id": card["action_id"], "error": str(exc), "launch_ref": exc.ref})
+            break
         except (LaunchError, NotOpenError, ValueError, LookupError) as exc:
             errors.append({"action_id": card["action_id"], "error": str(exc)})
     return {"launched": launched_rows, "errors": errors, "skipped": None}

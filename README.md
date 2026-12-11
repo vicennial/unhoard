@@ -344,7 +344,8 @@ untrusted post never sees your files. See [Privacy and safety](#privacy-and-safe
 ### What does it cost?
 
 unhoard is free and Apache-2.0 licensed. Reading bookmarks through the X API typically needs a paid X API plan, and
-enrichment uses your own agent's tokens (`enrich --limit 5` first to see the cost).
+enrichment uses your own agent's tokens (`enrich --limit 5` first to see the cost). Omit `--limit` to process all eligible bookmarks.
+`--limit 0` skips enrichment even with `--retry-errors`. Negative limits are rejected.
 
 ## Development
 

@@ -27,6 +27,12 @@ class LaunchError(RuntimeError):
     """The adapter could not start the work."""
 
 
+class CapacityUnavailable(LaunchError):
+    """The adapter counts running sessions but could not measure them now (server error, timeout, bad reply).
+
+    Distinct from ``None`` (the adapter does not count sessions): a configured running cap must not be skipped."""
+
+
 class TargetChanged(LaunchError):
     """The page showed one target (say "Show brief") but Go would now do another (an Omnigent session), or the other
     way round. Nothing was started; the page must reload and show the right button."""
@@ -126,5 +132,5 @@ def make_launcher(cfg: Config) -> Launcher:
     return _build(name, cfg)
 
 
-__all__ = ["ADAPTERS", "AUTO", "AutoLauncher", "LaunchError", "Launcher", "Target", "TargetChanged", "make_launcher",
+__all__ = ["ADAPTERS", "AUTO", "AutoLauncher", "CapacityUnavailable", "LaunchError", "Launcher", "Target", "TargetChanged", "make_launcher",
            "probe_omnigent", "render_brief", "resolve_target"]
