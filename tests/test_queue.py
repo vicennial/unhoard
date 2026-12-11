@@ -1,8 +1,12 @@
 import helpers
 import datetime as dt
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 from unhoard import queue as cq
+from unhoard import store, sync
 from unhoard.launch import TargetChanged
 
 NOW = dt.datetime(2026, 10, 17, 12, 0, tzinfo=dt.timezone.utc)
@@ -59,6 +63,43 @@ class QueueTests(helpers.TempCase):
         self.assertEqual(seen["card"]["title"], "High task")
         self.assertEqual(seen["card"]["source_url"], "https://x.com/b.example/status/2")
         self.assertEqual(out["launch_ref"], "sess-1")
+
+    def test_go_during_first_sync_fetch(self):
+        self.check_go_during_fetch(sync.sync)
+
+    def test_go_during_first_refresh_fetch(self):
+        self.check_go_during_fetch(sync.refresh)
+
+    def check_go_during_fetch(self, pull):
+        launching = threading.Event()
+        fetching = threading.Event()
+        calls = []
+
+        def launch(card, note):
+            calls.append(card["action_id"])
+            launching.set()
+            self.assertTrue(fetching.wait(5))
+            return {"ref": "sess-1"}
+
+        def decide():
+            with closing(store.connect(self.paths)) as db:
+                db.execute("PRAGMA busy_timeout=100")
+                return cq.decide(db, HIGH, "go", launch=launch, now=NOW)
+
+        def fetch(url, token):
+            fetching.set()
+            # Go must finish and its writes must be visible before the first page returns.
+            self.assertEqual(decision.result(timeout=5)["launch_ref"], "sess-1")
+            row = self.row(HIGH)
+            self.assertEqual((row["status"], row["launch_status"], row["launch_ref"]), ("accepted", "started", "sess-1"))
+            self.assertEqual(row["card_decided_at"], store.timestamp(NOW))
+            return {"data": []}
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            decision = pool.submit(decide)
+            self.assertTrue(launching.wait(5))
+            pull(self.db, token="test-token", user_id="42", fetch=fetch)
+        self.assertEqual(calls, [HIGH])
 
     def test_go_failure_rolls_back_to_proposed(self):
         def fail(_card, _note):

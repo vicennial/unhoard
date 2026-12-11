@@ -16,6 +16,8 @@ from .brief import render_brief
 DEFAULT_WORKSPACE = "unhoard-tasks"  # in the home folder, when the host is this machine
 CLEANUP_RETRIES = 2
 CLEANUP_BACKOFF = 0.5  # seconds before retrying DELETE on an empty session
+# Only explicit request rejections prove the event was not accepted. A gateway can fail after forwarding it.
+EVENT_REJECTIONS = {400, 401, 403, 404, 405, 413, 415, 422, 429}
 
 
 def user_message(text: str) -> dict:
@@ -135,7 +137,7 @@ class OmnigentLauncher:
         return sum(1 for item in listed if isinstance(item, dict) and item.get("status") == "running")
 
     def _delete_session(self, api: str, session_id: str) -> bool:
-        """Delete an empty session after a failed first message; retry briefly across transient restarts."""
+        """Delete an empty session after a rejected first message; retry briefly across transient restarts."""
         from . import LaunchError
         for attempt in range(self.cleanup_retries + 1):
             try:
@@ -156,6 +158,7 @@ class OmnigentLauncher:
         project = self.project_id(api)
         if project:
             body["project_id"] = project
+        message = user_message(render_brief(card, note))
         out = self._call(api, "POST", "/v1/sessions", body)
         session_id = out.get("session_id") or out.get("id")
         if not session_id:
@@ -163,8 +166,13 @@ class OmnigentLauncher:
         # The brief goes in as the first event, as the Omnigent app sends a first message. Given as initial_items at
         # create time it is kept as history only while the host is still starting the agent, and no turn runs.
         try:
-            self._call(api, "POST", f"/v1/sessions/{session_id}/events", user_message(render_brief(card, note)))
-        except LaunchError as exc:
+            self._call(api, "POST", f"/v1/sessions/{session_id}/events", message)
+        except Exception as exc:
+            # Once the POST is attempted, even a response read or decoding error can mean work is running.
+            if not isinstance(exc, LaunchError) or getattr(exc, "status", None) not in EVENT_REJECTIONS:
+                return {"ref": str(session_id), "status": "delivery_unknown", "target": "omnigent",
+                        "message": f"First message delivery unknown. Inspect Omnigent session {session_id}. "
+                                   "The task may already be running."}
             if not self._delete_session(api, str(session_id)):
                 err = LaunchError(
                     f"{exc}; empty session {session_id} could not be deleted — remove it in Omnigent if it remains"

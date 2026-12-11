@@ -25,6 +25,7 @@ import re
 import secrets
 import sqlite3
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -41,6 +42,7 @@ CONTEXT_OPEN = "BEGIN_READER_CONTEXT"
 CONTEXT_CLOSE = "END_READER_CONTEXT"
 MARKERS = (OPEN, CLOSE, DERIVED_OPEN, DERIVED_CLOSE, CONTEXT_OPEN, CONTEXT_CLOSE)
 MAX_POST_CHARS = 8000
+CLAIM_GRACE_SECONDS = 60
 
 LIMITS = {"summary": 600, "why_saved": 600, "title": 120, "brief": 2000, "label": 40,
           "topic": 60, "link_summary": 800}
@@ -525,7 +527,23 @@ def new_action_id() -> str:
 
 
 def store_result(db: sqlite3.Connection, tweet_id: str, result: dict) -> int:
-    """Save an enrichment and its proposals. Earlier *undecided* proposals are replaced; decided ones stay."""
+    """Store precomputed proposals (demo data) only on an unclaimed bookmark."""
+    return _store_result(db, tweet_id, result, claim=None) or 0
+
+
+def _store_result(db: sqlite3.Connection, tweet_id: str, result: dict, claim: str | None) -> int | None:
+    """Release ownership and replace proposals atomically. None means we lost the claim."""
+    with db:
+        updated = db.execute("""UPDATE bookmarks SET state='enriched', error=NULL, enrich_claim=NULL, enrich_until=NULL
+                                WHERE tweet_id=? AND enrich_claim IS ?""", (tweet_id, claim))
+        if not updated.rowcount:
+            return None
+        _write_result(db, tweet_id, result)
+    return len(result["tasks"])
+
+
+def _write_result(db: sqlite3.Connection, tweet_id: str, result: dict) -> None:
+    """Replace only undecided proposals in the same transaction as the ownership check."""
     stamp = timestamp()
     db.execute("DELETE FROM actions WHERE tweet_id=? AND status='proposed' AND snoozed_until IS NULL "
                "AND card_decided_at IS NULL", (tweet_id,))
@@ -539,9 +557,6 @@ def store_result(db: sqlite3.Connection, tweet_id: str, result: dict) -> int:
         db.execute("""INSERT INTO actions(action_id,tweet_id,title,brief,label,priority,created_at)
                       VALUES(?,?,?,?,?,?,?)""",
                    (new_action_id(), tweet_id, task["title"], task["brief"], task["label"], task["priority"], stamp))
-    db.execute("UPDATE bookmarks SET state='enriched', error=NULL WHERE tweet_id=?", (tweet_id,))
-    db.commit()
-    return len(result["tasks"])
 
 
 def _bookmark(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
@@ -558,15 +573,34 @@ def _invoke(argv: list[str], prompt: str, timeout: int, runner: Runner | None, c
     return runner(argv, prompt, timeout)
 
 
+def _claim(db: sqlite3.Connection, row: sqlite3.Row, cfg: Config, timeout: int) -> str | None:
+    """Claim the observed state, even for explicit re-enrichment. Another worker may have finished since SELECT."""
+    # Allow for each sequential context helper, process cleanup and local I/O. Renew before the relate pass.
+    helpers = sum(len(cfg.get("context", key, []) or []) for key in ("repos", "commands"))
+    helper_timeout = max(0, int(cfg.get("context", "command_timeout", 30)))
+    seconds = max(0, timeout) + helpers * (helper_timeout + 5) + CLAIM_GRACE_SECONDS
+    now = int(time.time())
+    claim = secrets.token_hex(16)
+    with db:
+        updated = db.execute("""UPDATE bookmarks SET enrich_claim=?, enrich_until=?
+                                WHERE tweet_id=? AND state=? AND (enrich_until IS NULL OR enrich_until<=?)""",
+                             (claim, now + seconds, row["tweet_id"], row["state"], now))
+    return claim if updated.rowcount else None
+
+
 def enrich_one(db: sqlite3.Connection, row: sqlite3.Row, cfg: Config, runner: Runner | None = None,
-               plan: dict | None = None) -> int:
-    """Enrich one bookmark in two passes; returns the number of proposals stored.
+               plan: dict | None = None) -> int | None:
+    """Enrich one bookmark in two passes. Return the proposal count, or None if another worker took the row.
 
     Failures are recorded on the row. A pass-1 failure means pass 2 is never started.
     """
     max_tasks = int(cfg.get("enrich", "max_tasks", 3))
     timeout = int(cfg.get("enrich", "timeout", 300))
     plan = plan or command_plan(cfg)
+    tweet_id = row["tweet_id"]
+    claim = _claim(db, row, cfg, timeout)
+    if claim is None:
+        return None
     stage = "read pass"
     try:
         cfg.paths.scratch_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -584,14 +618,28 @@ def enrich_one(db: sqlite3.Connection, row: sqlite3.Row, cfg: Config, runner: Ru
         deny = mcp.deny_tools(selection, mcp.load_exposed(cfg.paths.data_dir)) if use_mcp else []
         with mcp.config_file(selection if use_mcp else mcp.McpSelection()) as mcp_path:
             argv = relate_argv(plan, sources, mcp_path, deny)
-            result = validate(extract_json(_invoke(argv, prompt, cfg.relate_timeout(), runner, scratch)), max_tasks,
+            relate_timeout = cfg.relate_timeout()
+            with db:
+                renewed = db.execute("UPDATE bookmarks SET enrich_until=? WHERE tweet_id=? AND enrich_claim=?",
+                                     (int(time.time()) + relate_timeout + CLAIM_GRACE_SECONDS, tweet_id, claim))
+            if not renewed.rowcount:
+                return None
+            result = validate(extract_json(_invoke(argv, prompt, relate_timeout, runner, scratch)), max_tasks,
                               summary=read["summary"], link_summary=read["link_summary"])
+        return _store_result(db, tweet_id, result, claim)
     except EnrichmentError as exc:
         error = EnrichmentError(f"{stage}: {exc}")
-        db.execute("UPDATE bookmarks SET state='error', error=? WHERE tweet_id=?", (str(error)[:500], row["tweet_id"]))
-        db.commit()
+        with db:
+            updated = db.execute("""UPDATE bookmarks SET state='error', error=?, enrich_claim=NULL, enrich_until=NULL
+                                    WHERE tweet_id=? AND enrich_claim=?""", (str(error)[:500], tweet_id, claim))
+        if not updated.rowcount:
+            return None
         raise error from exc
-    return store_result(db, row["tweet_id"], result)
+    except BaseException:
+        with db:
+            db.execute("UPDATE bookmarks SET enrich_claim=NULL, enrich_until=NULL WHERE tweet_id=? AND enrich_claim=?",
+                       (tweet_id, claim))
+        raise
 
 
 def enrich_pending(db: sqlite3.Connection, cfg: Config, limit: int | None = None, retry_errors: bool = False,
@@ -600,8 +648,9 @@ def enrich_pending(db: sqlite3.Connection, cfg: Config, limit: int | None = None
     states = ("pending", "error") if retry_errors else ("pending",)
     marks = ",".join("?" for _ in states)
     sql = (f"SELECT * FROM bookmarks WHERE state IN ({marks}) "
+           "AND (enrich_until IS NULL OR enrich_until<=?) "
            "ORDER BY CASE state WHEN 'pending' THEN 0 ELSE 1 END, first_seen_at DESC, tweet_id DESC")
-    params: list[Any] = list(states)
+    params: list[Any] = [*states, int(time.time())]
     if limit:
         sql += " LIMIT ?"
         params.append(int(limit))
@@ -609,8 +658,10 @@ def enrich_pending(db: sqlite3.Connection, cfg: Config, limit: int | None = None
     out = {"enriched": 0, "tasks": 0, "errors": [], "warnings": plan["warnings"]}
     for row in db.execute(sql, params).fetchall():
         try:
-            out["tasks"] += enrich_one(db, row, cfg, runner, plan)
-            out["enriched"] += 1
+            tasks = enrich_one(db, row, cfg, runner, plan)
+            if tasks is not None:
+                out["tasks"] += tasks
+                out["enriched"] += 1
         except EnrichmentError as exc:
             out["errors"].append({"tweet_id": row["tweet_id"], "error": str(exc)})
     return out

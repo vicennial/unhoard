@@ -147,6 +147,7 @@ textarea:focus{outline:none;border-color:var(--ink);box-shadow:0 0 0 1px var(--i
 .annunciator .retry{margin-left:6px;border:1px solid var(--seam-hi);background:var(--well);border-radius:4px;padding:2px 10px;cursor:pointer;font-size:var(--t-legend);font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--ink)}
 .board .row{grid-template-columns:12px minmax(0,1.2fr) minmax(120px,170px) minmax(0,1fr);cursor:default}
 .board .dot.ok{background:var(--go-dot)}
+.board .fault{grid-column:2/-1;overflow-wrap:anywhere}
 .board .row:hover{background:none}
 .state{font-size:var(--t-legend);font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--go-text)}
 .state.failed{color:var(--scrub-text)}

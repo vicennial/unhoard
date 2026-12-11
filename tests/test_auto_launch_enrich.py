@@ -1,7 +1,9 @@
 """Tests for pending-first error retries and opt-in auto-launch after enrichment."""
 from __future__ import annotations
 
+import contextlib
 import helpers
+import io
 import json
 import tempfile
 import unittest
@@ -9,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from unhoard import config, enrich, queue, store
+from unhoard.launch import AutoLauncher
 from unhoard.launch.omnigent import OmnigentLauncher
 
 
@@ -125,6 +128,35 @@ class PendingFirstAndAutoLaunchTests(unittest.TestCase):
                 self.assertEqual([r["action_id"] for r in res_next["launched"]], ["BMK-AAAA0001"])
                 st_med = db.execute("SELECT status FROM actions WHERE action_id='BMK-AAAA0002'").fetchone()[0]
                 self.assertEqual(st_med, "proposed")
+            finally:
+                db.close()
+
+    def test_auto_launch_skips_print_target(self):
+        with tempfile.TemporaryDirectory() as td:
+            db, cfg = self._seed_db(Path(td))
+            try:
+                db.execute(
+                    "INSERT INTO bookmarks(tweet_id, text, author_username, source_url, first_seen_at, last_seen_at, raw_json, state) "
+                    "VALUES('t1', 'body', 'ada.example', 'https://x.com/ada.example/status/t1', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', '{}', 'enriched')"
+                )
+                db.execute(
+                    "INSERT INTO enrichments(tweet_id, summary, link_summary, why_saved, confidence, enriched_at) "
+                    "VALUES('t1', 'sum', '', 'why', 0.9, '2026-12-01T00:00:00Z')"
+                )
+                db.execute(
+                    "INSERT INTO actions(action_id, tweet_id, title, brief, label, priority, created_at) "
+                    "VALUES('BMK-AAAA0001', 't1', 'High task', 'Brief 1', 'work', 'high', '2026-12-01T00:00:00Z')"
+                )
+                db.commit()
+                stdout = io.StringIO()
+                with mock.patch("unhoard.launch.probe_omnigent", return_value=False), \
+                        contextlib.redirect_stdout(stdout):
+                    res = queue.auto_launch_open(db, priorities=["high"], max_per_run=1, launcher=AutoLauncher(cfg))
+                self.assertEqual(res["skipped"], "print_target")
+                self.assertEqual(res["launched"], [])
+                row = db.execute("SELECT status, launch_status FROM actions WHERE action_id='BMK-AAAA0001'").fetchone()
+                self.assertEqual(tuple(row), ("proposed", None))
+                self.assertEqual(stdout.getvalue(), "")
             finally:
                 db.close()
 

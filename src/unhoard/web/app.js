@@ -181,7 +181,8 @@
     }).then(function (r) {
       delete state.drafts[card.action_id];  // answered: the note went with the answer (or was not wanted)
       notice(decision === "go" ? goneNotice(r, card) :
-             decision === "later" ? "Held for a few days: " + card.title : "Skipped: " + card.title, false);
+             decision === "later" ? "Held for a few days: " + card.title : "Skipped: " + card.title,
+             r.launch_status === "delivery_unknown");
       if (decision === "go" && r.launch_target === "print" && typeof r.brief === "string") showBrief(card, r.brief);
       panel.classList.add("leaving");
       return new Promise(function (ok) { setTimeout(ok, reduced ? 0 : 230); });
@@ -206,6 +207,7 @@
 
   // The notice after Go comes from what the server says it did, not from the label the page showed.
   function goneNotice(r, card) {
+    if (r.launch_status === "delivery_unknown") return r.message;
     if (r.launch_target === "print") return "Brief ready, shown above: " + card.title;
     if (r.launch_target === "omnigent") return "Started in Omnigent: " + card.title;
     if (r.launch_target === "command") return "Started your command: " + card.title;
@@ -489,9 +491,11 @@
 
   function launchedRow(card) {
     var failed = card.launch_status === "failed";
+    var unknown = card.launch_status === "delivery_unknown";
     return el("div", { class: "row" + (card.action_id === state.arrived ? " arrived" : ""), role: "listitem" },
-      el("span", { class: "dot " + (failed ? "p-high" : "ok") }),
+      el("span", { class: "dot " + (failed || unknown ? "p-high" : "ok") }),
       el("span", { class: "rtask", text: card.title }), who(card, true),
+      unknown ? el("span", { class: "fault", text: card.launch_error }) :
       card.launch_ref && /^https?:/.test(card.launch_ref)
         ? el("a", { href: card.launch_ref, target: "_blank", rel: "noopener noreferrer", class: "state", text: "Open session" })
         : el("span", { class: "state" + (failed ? " failed" : ""), text: failed ? "Failed" : (card.launch_status || "Launched") }));

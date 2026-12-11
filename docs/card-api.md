@@ -43,7 +43,11 @@ the server answers **409** `{"ok": false, "reason": "target_changed", "message":
 current `launch` object) and starts nothing; the card stays open and the page reloads. The check is made before the
 card is touched and again at the moment of launching. Without `expect_target` (the command line, an older page), `auto`
 with an `[omnigent] agent_id` set and no answer from Omnigent is an error (**502**, the card goes back to the queue)
-rather than a silent print. A Go that fails for another reason is also a 502 and the card goes back to the queue.
+rather than a silent print. A confirmed launch failure also returns 502 and puts the card back in the queue.
+
+If Omnigent may have received the first message, the server returns **202** with `status: "accepted"`,
+`launch_status: "delivery_unknown"`, `retryable: false` and a `message` asking you to inspect the session
+identified by `launch_ref`. The card stays in `launched` with that message in `launch_error`. Another Go returns **409**.
 
 `launched` lists cards that were answered Go, newest first (at most 20), and adds `launch_ref` (for the
 `omnigent` adapter, the session id), `launch_status` and `decided_at`.

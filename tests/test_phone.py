@@ -22,6 +22,7 @@ from unhoard.server import BookmarksServer
 from unhoard.store import connect
 
 NAME = "mybox.tail1234.ts.net"
+INVALID_IDENTITY_SETTINGS = (0, "", [], "false")
 
 
 class HostRuleTests(unittest.TestCase):
@@ -171,6 +172,7 @@ class HostAndOriginTests(Served):
 
     def test_the_identity_requirement_can_be_turned_off(self):
         self.serve([NAME], require_tailscale_identity=False)
+        self.assertIs(self.server.require_identity, False)
         self.assertEqual(self.call("GET", "/api/cards", host=NAME, login=None), 200)
         self.assertEqual(self.call("POST", "/api/cards/BMK-0000000B/decide", host=NAME, origin=f"https://{NAME}",
                                    body={"decision": "skip"}, login=None), 200)
@@ -179,8 +181,11 @@ class HostAndOriginTests(Served):
         self.assertEqual(self.call("GET", "/api/cards", host=NAME, origin=f"http://{NAME}", login=None), 403)
 
     def test_a_non_boolean_setting_does_not_open_the_check(self):
-        self.serve([NAME], require_tailscale_identity="false")  # a string: the config check reports it, the server fails closed
-        self.assertEqual(self.call("GET", "/api/cards", host=NAME, login=None), 403)
+        for value in INVALID_IDENTITY_SETTINGS:
+            with self.subTest(value=value):
+                self.serve([NAME], require_tailscale_identity=value)
+                self.assertEqual(self.call("GET", "/api/cards", host=NAME, login=None), 403)
+                self.assertIs(self.server.require_identity, True)
 
     def test_the_identity_value_is_never_logged_or_echoed(self):
         self.serve([NAME])
@@ -474,10 +479,13 @@ class CliTests(helpers.TempCase):
         self.assertIs(json.loads(self.run_cli("status")[1])["require_tailscale_identity"], True)  # the default
         self.paths.config_file.write_text("[server]\nrequire_tailscale_identity = false\n")
         self.assertIs(json.loads(self.run_cli("status")[1])["require_tailscale_identity"], False)
-        self.paths.config_file.write_text('[server]\nrequire_tailscale_identity = "no"\n')
-        info = json.loads(self.run_cli("status")[1])
-        self.assertTrue(any("require_tailscale_identity must be bool" in p for p in info["config_problems"]))
-        self.assertIs(info["require_tailscale_identity"], True)  # a wrong type never turns the check off
+        for value in INVALID_IDENTITY_SETTINGS:
+            with self.subTest(value=value):
+                self.paths.config_file.write_text(f'[server]\nallowed_hosts = ["{NAME}"]\n'
+                                                  f'require_tailscale_identity = {json.dumps(value)}\n')
+                info = json.loads(self.run_cli("status")[1])
+                self.assertTrue(any("require_tailscale_identity must be bool" in p for p in info["config_problems"]))
+                self.assertIs(info["require_tailscale_identity"], True)
 
     def test_doctor_row_appears_only_when_hosts_are_set(self):
         self.assertIsNone(doctor.check_phone(Config({}, self.paths, env={})))
