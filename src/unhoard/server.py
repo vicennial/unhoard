@@ -83,7 +83,7 @@ class BookmarksServer(ThreadingHTTPServer):
         # extra names from [server] allowed_hosts (a private-network name for phone access): matched by name, with or
         # without a port. The server still binds 127.0.0.1 only; a reverse proxy such as `tailscale serve` reaches it.
         self.extra_hosts = frozenset(cfg.allowed_hosts()) if cfg is not None else frozenset()
-        self.require_identity = bool(cfg.get("server", "require_tailscale_identity", True)) if cfg is not None else True
+        self.require_identity = cfg is None or cfg.get("server", "require_tailscale_identity", True) is not False
 
     def launch_info(self) -> dict:
         """What Go will do now, for the page's button: the ``configured`` adapter, the ``target`` (print, command or
@@ -306,7 +306,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(502, {"ok": False, "message": f"launch failed, the card is back in the queue: {str(exc)[:300]}"})
         finally:
             db.close()
-        self._json(200, result)
+        self._json(202 if result.get("launch_status") == "delivery_unknown" else 200, result)
 
 
 def can_open_browser(env=None, platform: str | None = None) -> bool:

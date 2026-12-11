@@ -86,10 +86,10 @@ class Recorder(BaseHTTPRequestHandler):
         code, payload, *extra = self.server.responder(self, body)  # an optional third item: extra response headers
         raw = json.dumps(payload).encode()
         self.send_response(code)
-        for name, value in (extra[0] if extra else {}).items():
+        headers = {"Content-Length": str(len(raw)), **(extra[0] if extra else {})}
+        for name, value in headers.items():
             self.send_header(name, value)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
 

@@ -5,6 +5,7 @@ import threading
 import unittest
 
 from unhoard import queue as cq
+from unhoard.launch.omnigent import OmnigentLauncher
 from unhoard.server import BookmarksServer, CSRF_HEADER
 from unhoard.store import connect
 
@@ -290,6 +291,36 @@ class DecideTests(ServerCase):
         self.assertEqual(self.db.execute("SELECT status FROM actions WHERE action_id=?", (HIGH,)).fetchone()[0], "proposed")
         cards = json.loads(self.call("GET", "/api/cards")[2])["picks"]
         self.assertEqual(cards[0]["launch_error"], "session service unavailable")
+
+    def test_truncated_first_message_ack_preserves_session_and_blocks_another_go(self):
+        def omnigent(handler, body):
+            if handler.path.endswith("/events"):
+                # The event was queued, but the connection closes before the promised body arrives.
+                return 200, {"queued": True}, {"Content-Length": "100"}
+            return 200, {"session_id": "s_active"}
+
+        with helpers.fake_http(omnigent) as (base, reqs):
+            self.server.launcher = OmnigentLauncher({"api": base, "agent_id": "ag_test", "host_id": "h"}, timeout=5)
+            status, body = self.decide(HIGH, {"decision": "go", "note": "only once"})
+            again, _ = self.decide(HIGH, {"decision": "go"})
+            auto = cq.auto_launch_open(self.db, priorities=["high"], max_per_run=1, max_running=0,
+                                       launcher=self.server.launcher)
+
+        self.assertEqual([(r["method"], r["path"]) for r in reqs],
+                         [("POST", "/v1/sessions"), ("POST", "/v1/sessions/s_active/events")])
+        self.assertIn("only once", reqs[1]["body"].decode())
+        self.assertEqual((status, body["launch_status"], body["launch_ref"]), (202, "delivery_unknown", "s_active"))
+        self.assertFalse(body["retryable"])
+        self.assertIn("inspect", body["message"].lower())
+        self.assertIn("s_active", body["message"])
+        self.assertEqual(again, 409)
+        self.assertEqual(auto["launched"], [])
+        row = self.db.execute("SELECT * FROM actions WHERE action_id=?", (HIGH,)).fetchone()
+        self.assertEqual((row["status"], row["launch_status"], row["launch_ref"]),
+                         ("accepted", "delivery_unknown", "s_active"))
+        self.assertEqual(row["launch_error"], body["message"])
+        self.assertEqual(row["note"], "only once")
+        self.assertIsNotNone(row["card_decided_at"])
 
     def test_double_decide_conflicts(self):
         self.assertEqual(self.decide(HIGH, {"decision": "skip"})[0], 200)

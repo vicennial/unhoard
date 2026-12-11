@@ -4,12 +4,14 @@ from __future__ import annotations
 import datetime as dt
 import os
 import sqlite3
+import stat
 import time
+from contextlib import suppress
 from pathlib import Path
 
 from .config import Paths, resolve_paths
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -31,7 +33,9 @@ CREATE TABLE IF NOT EXISTS bookmarks(
   author_verified INTEGER,
   metrics_json TEXT,
   text_display TEXT,
-  links_json TEXT
+  links_json TEXT,
+  enrich_claim TEXT,
+  enrich_until INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS media(
@@ -92,6 +96,8 @@ ADDED_COLUMNS = (
     ("bookmarks", "metrics_json", "TEXT"),
     ("bookmarks", "text_display", "TEXT"),
     ("bookmarks", "links_json", "TEXT"),
+    ("bookmarks", "enrich_claim", "TEXT"),
+    ("bookmarks", "enrich_until", "INTEGER"),
     ("media", "position", "INTEGER NOT NULL DEFAULT 0"),
     ("media", "video_url", "TEXT"),
     ("media", "width", "INTEGER"),
@@ -146,23 +152,34 @@ def _set_up(db: sqlite3.Connection, seconds: float = 10.0) -> None:
             time.sleep(0.05)
 
 
+def _restrict_permissions(path: Path) -> None:
+    mode = path.lstat().st_mode
+    if not stat.S_ISREG(mode):
+        raise OSError(f"Expected a regular SQLite file: {path}")
+    if mode & 0o077:
+        path.chmod(mode & 0o600, follow_symlinks=False)
+
+
 def connect(paths: Paths | Path | str | None = None) -> sqlite3.Connection:
     """Open (creating if needed) the database. Accepts Paths, or a file path for tests."""
     if paths is None:
         paths = resolve_paths()
     db_file = paths.db_file if isinstance(paths, Paths) else Path(paths)
-    fresh = not db_file.exists()
     db_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name == "posix" and str(db_file) != ":memory:":
+        # SQLite copies the database permissions when creating its WAL and shared memory.
+        try:
+            db_file.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:  # includes another process winning creation
+            _restrict_permissions(db_file)
+        for suffix in ("-wal", "-shm"):
+            with suppress(FileNotFoundError):  # the last connection may remove these at any time
+                _restrict_permissions(Path(f"{db_file}{suffix}"))
     db = sqlite3.connect(db_file, timeout=10)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
     db.execute("PRAGMA busy_timeout=5000")
     _set_up(db)
-    if fresh:
-        try:
-            os.chmod(db_file, 0o600)  # bookmarks are private reading history
-        except OSError:
-            pass
     return db
 
 

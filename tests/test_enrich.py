@@ -3,7 +3,10 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -363,6 +366,90 @@ class EnrichFlowTests(helpers.TempCase):
         cfg = self.config(enrich={"read_command": ["read-agent"], "relate_command": ["relate-agent"], "timeout": 7})
         enrich.enrich_pending(self.db, cfg, limit=1, runner=runner)
         self.assertEqual(seen, [("read-agent", 7), ("relate-agent", 600)])  # the relate pass waits at least 600 s
+
+
+class EnrichmentClaimTests(helpers.TempCase):
+    def setUp(self):
+        super().setUp()
+        payload = helpers.fixture("bookmarks_page1.json")
+        payload["data"] = payload["data"][:1]
+        sync.ingest_payload(self.db, payload)
+        self.cfg = self.config(enrich={"read_command": ["read"], "relate_command": ["relate"]})
+
+    def runner(self, argv, prompt, timeout):
+        if argv[0] == "read":
+            return json.dumps({"summary": "winner", "topics": [], "kind": "tool"})
+        return json.dumps({"why_saved": "w", "confidence": 1,
+                           "tasks": [{"title": "winner", "brief": "b", "priority": "high"}]})
+
+    def test_overlapping_workers_run_only_one_pair_of_passes(self):
+        started, resume = threading.Event(), threading.Event()
+        calls = []
+
+        def worker():
+            with closing(helpers.connect(self.paths)) as db:
+                def blocking(argv, prompt, timeout):
+                    self.assertFalse(db.in_transaction)
+                    calls.append(argv[0])
+                    if argv[0] == "read":
+                        started.set()
+                        self.assertTrue(resume.wait(10))
+                    return self.runner(argv, prompt, timeout)
+                return enrich.enrich_pending(db, self.cfg, limit=1, runner=blocking)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(worker)
+            try:
+                self.assertTrue(started.wait(10))
+                other = mock.Mock(side_effect=self.runner)
+                second = enrich.enrich_pending(self.db, self.cfg, limit=1, retry_errors=True, runner=other)
+            finally:
+                resume.set()
+            result = first.result()
+        other.assert_not_called()
+        self.assertEqual(calls, ["read", "relate"])
+        self.assertEqual((result["enriched"], result["tasks"], result["errors"]), (1, 1, []))
+        self.assertEqual((second["enriched"], second["tasks"], second["errors"]), (0, 0, []))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM actions").fetchone()[0], 1)
+
+    def test_expired_claim_is_recovered_and_late_results_are_discarded(self):
+        for stage, malformed in (("read", False), ("relate", False), ("relate", True)):
+            with self.subTest(stage=stage, malformed=malformed), closing(helpers.connect(self.paths)) as other:
+                with self.db:
+                    self.db.execute("UPDATE bookmarks SET state='pending'")
+                calls = []
+
+                def delayed(argv, prompt, timeout):
+                    calls.append(argv[0])
+                    if argv[0] == stage:
+                        # Simulate a worker suspended past its lease, then resumed after recovery.
+                        with other:
+                            other.execute("UPDATE bookmarks SET enrich_until=0")
+                        winner = enrich.enrich_pending(other, self.cfg, runner=self.runner)
+                        self.assertEqual((winner["enriched"], winner["tasks"]), (1, 1))
+                        if malformed:
+                            return "not JSON"
+                    return self.runner(argv, prompt, timeout).replace("winner", "stale")
+
+                out = enrich.enrich_pending(self.db, self.cfg, runner=delayed)
+                self.assertEqual(calls, ["read"] if stage == "read" else ["read", "relate"])
+                self.assertEqual((out["enriched"], out["tasks"], out["errors"]), (0, 0, []))
+                row = self.db.execute("SELECT state,error,enrich_claim,enrich_until FROM bookmarks").fetchone()
+                self.assertEqual(tuple(row), ("enriched", None, None, None))
+                self.assertEqual(self.db.execute("SELECT summary FROM enrichments").fetchone()[0], "winner")
+                self.assertEqual([r[0] for r in self.db.execute("SELECT title FROM actions")], ["winner"])
+
+    def test_stale_pending_snapshot_cannot_reenrich_completed_row(self):
+        pending = self.db.execute("SELECT * FROM bookmarks").fetchone()
+        enrich.enrich_pending(self.db, self.cfg, runner=self.runner)
+        runner = mock.Mock(side_effect=self.runner)
+        self.assertIsNone(enrich.enrich_one(self.db, pending, self.cfg, runner=runner))
+        runner.assert_not_called()
+
+    def test_interruption_releases_claim_for_immediate_retry(self):
+        with self.assertRaises(KeyboardInterrupt):
+            enrich.enrich_pending(self.db, self.cfg, runner=mock.Mock(side_effect=KeyboardInterrupt))
+        self.assertEqual(enrich.enrich_pending(self.db, self.cfg, runner=self.runner)["enriched"], 1)
 
 
 class BackwardCompatTests(helpers.TempCase):

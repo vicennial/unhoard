@@ -7,6 +7,15 @@ All notable changes to unhoard are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Release the SQLite writer lock before fetching the first bookmark page during sync so concurrent readers/writers are not blocked during X API requests.
+- Create SQLite database, WAL, and SHM files with private `0600` permissions before WAL initialization.
+- Fail closed on invalid Tailscale identity configuration instead of falling back to open access.
+- Prevent auto-launch on the `print` target from silently marking top cards accepted or corrupting enrich JSON output.
+- Preserve Omnigent sessions when first-message delivery is uncertain instead of deleting potentially live sessions.
+- Prevent partial X API responses from advancing the incremental sync checkpoint.
+- Claim pending bookmarks atomically before running paid enrichment passes so concurrent enrichers cannot double-spend.
+
 ## [0.1.4] - 2026-12-04
 
 ### Added

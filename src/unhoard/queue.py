@@ -7,6 +7,7 @@ keeps the queue a habit instead of a chore; Later hides a card for a few days.
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import re
 import sqlite3
 from typing import Callable
@@ -140,7 +141,7 @@ def decide(db: sqlite3.Connection, action_id: str, decision: str, note: str = ""
     """Apply the user's answer. On Go, ``launch(card, note)`` starts the work.
 
     Go marks the card accepted *before* launching, so a double click cannot
-    launch twice, and rolls it back to proposed if the launch fails.
+    launch twice. An uncertain delivery keeps the card accepted with its session reference.
     """
     if not ACTION_ID_RE.match(action_id or ""):
         raise ValueError("invalid card id")
@@ -191,9 +192,12 @@ def decide(db: sqlite3.Connection, action_id: str, decision: str, note: str = ""
                (str(exc)[:800], action_id))
         raise
     status = str(result.get("status") or "started")
-    update("UPDATE actions SET launch_ref=?, launch_status=?, card_decided_at=? WHERE action_id=?",
-           (ref, status, stamp, action_id))
+    warning = result.get("message") if status == "delivery_unknown" else None
+    update("UPDATE actions SET launch_ref=?, launch_status=?, launch_error=?, card_decided_at=? WHERE action_id=?",
+           (ref, status, warning, stamp, action_id))
     out = {"ok": True, "action_id": action_id, "status": "accepted", "launch_ref": ref, "launch_status": status}
+    if status == "delivery_unknown":
+        out.update(message=warning, retryable=False)
     for key, name in (("target", "launch_target"), ("brief", "brief")):  # what ran, and the text for "Show brief"
         if isinstance(result.get(key), str):
             out[name] = result[key]
@@ -208,14 +212,27 @@ def auto_launch_open(db: sqlite3.Connection, *, priorities: tuple[str, ...] | li
     Skips tweets that already have an accepted/launched task, and skips launching when the target
     adapter reports ``max_running`` or more currently running sessions.
     """
-    from .launch import LaunchError
+    from .launch import AutoLauncher, LaunchError, resolve_target
+    from .launch.printer import PrintLauncher
     allowed = {str(p).lower() for p in priorities if isinstance(p, str)}
     limit = max(0, int(max_per_run))
     cap_running = max(0, int(max_running))
     if not allowed or limit == 0:
         return {"launched": [], "errors": [], "skipped": None}
 
-    running_fn = getattr(launcher, "running_sessions_count", None)
+    # The print target starts nothing: auto-launching it would mark cards accepted that the user never saw, and
+    # print untrusted briefs into the caller's stdout. Skip it; pin the AutoLauncher to the resolved target so a
+    # target that changes mid-run raises TargetChanged (rolled back by decide) instead of printing.
+    if isinstance(launcher, PrintLauncher):
+        return {"launched": [], "errors": [], "skipped": "print_target"}
+    if isinstance(launcher, AutoLauncher):
+        effective = resolve_target(launcher.cfg).effective
+        if effective == "print":
+            return {"launched": [], "errors": [], "skipped": "print_target"}
+        launcher = functools.partial(launcher, expect=effective)
+        running_fn = getattr(launcher.func, "running_sessions_count", None)
+    else:
+        running_fn = getattr(launcher, "running_sessions_count", None)
     running = running_fn() if (callable(running_fn) and cap_running > 0) else None
     if running is not None and running >= cap_running:
         return {"launched": [], "errors": [], "skipped": "busy", "running": running}
@@ -245,6 +262,7 @@ def auto_launch_open(db: sqlite3.Connection, *, priorities: tuple[str, ...] | li
                 "priority": card["priority"],
                 "launch_ref": res["launch_ref"],
                 "launch_status": res["launch_status"],
+                **({"message": res["message"]} if "message" in res else {}),
             })
         except (LaunchError, NotOpenError, ValueError, LookupError) as exc:
             errors.append({"action_id": card["action_id"], "error": str(exc)})

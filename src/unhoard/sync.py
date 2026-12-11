@@ -136,7 +136,6 @@ def refresh(db: sqlite3.Connection, *, token: str, user_id: str = "", api_base: 
     if not token:
         raise SyncError(NO_TOKEN)
     user_id = user_id or get_meta(db, USER_ID_KEY) or whoami(api_base, token, fetch)
-    set_meta(db, USER_ID_KEY, user_id)
     seen = updated = pages = 0
     cursor: str | None = None
     complete = False
@@ -147,6 +146,8 @@ def refresh(db: sqlite3.Connection, *, token: str, user_id: str = "", api_base: 
         room = max_items - seen
         if len(rows) > room:
             payload = {**payload, "data": rows[:max(room, 0)]}
+        if pages == 1:  # Commit with the page so the fetch never holds the writer lock.
+            set_meta(db, USER_ID_KEY, user_id)
         result = refresh_payload(db, payload)
         seen += result["seen"]
         updated += result["updated"]
@@ -217,7 +218,6 @@ def sync(db: sqlite3.Connection, *, token: str, user_id: str = "", api_base: str
     if not token:
         raise SyncError(NO_TOKEN)
     user_id = user_id or get_meta(db, USER_ID_KEY) or whoami(api_base, token, fetch)
-    set_meta(db, USER_ID_KEY, user_id)
     checkpoint = None if full else get_meta(db, CHECKPOINT_KEY)
     seen = inserted = pages = 0
     newest: str | None = None
@@ -227,12 +227,22 @@ def sync(db: sqlite3.Connection, *, token: str, user_id: str = "", api_base: str
         payload = fetch(page_url(api_base, user_id, cursor), token)
         pages += 1
         rows = payload.get("data") or []
+        # A partial page can contain the checkpoint or look like the last page.
+        # Only missing optional expansions are safe to ignore alongside bookmarks.
+        errors = payload.get("errors", [])
+        if not isinstance(errors, list) or (errors and not rows) or any(
+            not isinstance(error, dict) or error.get("resource_type") not in ("user", "media")
+            for error in errors
+        ):
+            raise SyncError("X API returned errors on a bookmark page. Checkpoint unchanged. Retry sync later.")
         if newest is None and rows:
             newest = str(rows[0].get("id"))
         room = max_items - seen
         cut = len(rows) > room  # honour the cap exactly
         if cut:
             payload = {**payload, "data": rows[:room]}
+        if pages == 1:  # Commit with the page so the fetch never holds the writer lock.
+            set_meta(db, USER_ID_KEY, user_id)
         result = ingest_payload(db, payload, stop_at=checkpoint)
         seen += result["seen"]
         inserted += result["inserted"]

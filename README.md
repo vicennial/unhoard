@@ -263,7 +263,8 @@ The Claude presets use `--no-chrome`; they are tested with Claude Code 2.1.303 (
 
 ## Privacy and safety
 
-- Everything is local: a SQLite file (mode 600) on your machine and a server on `127.0.0.1`.
+- The server listens on `127.0.0.1`. On POSIX systems, only the file owner can read or write the local SQLite
+  database, its write-ahead log (`-wal`) and its shared-memory file (`-shm`).
 - The **only** place bookmark text leaves your machine is the agent command *you* configure, which may
   send it to a model provider. The X token is removed from that command's environment, and the command
   runs in a scratch directory, not in your projects.

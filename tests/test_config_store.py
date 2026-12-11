@@ -1,12 +1,17 @@
 import helpers  # noqa: F401  (makes src importable)
 import os
 import sqlite3
+import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
 from unhoard import config as C
 from unhoard.store import connect, counts, get_meta, set_meta, timestamp
+from unhoard.sync import ingest_payload
 import datetime as dt
 
 
@@ -115,6 +120,50 @@ class StoreTests(helpers.TempCase):
         stamp = timestamp(dt.datetime(2026, 1, 2, 3, 4, 5, 999, tzinfo=dt.timezone(dt.timedelta(hours=2))))
         self.assertEqual(stamp, "2026-01-02T01:04:05Z")
 
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX file permissions")
+class StorePermissionTests(unittest.TestCase):
+    def setUp(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        directory.chmod(0o755)
+        self.addCleanup(os.umask, os.umask(0o022))
+        self.path = directory / "bookmarks.sqlite3"
+        self.files = [self.path, Path(f"{self.path}-wal"), Path(f"{self.path}-shm")]
+
+    def assert_private(self):
+        for path in self.files:
+            self.assertEqual(path.stat().st_mode & 0o077, 0, path.name)
+
+    def test_live_bookmark_files_are_private(self):
+        with closing(connect(self.path)) as db:
+            text = "private bookmark in the live WAL"
+            ingest_payload(db, {"data": [{"id": "123", "text": text}]})
+            self.assertIn(text.encode(), self.files[1].read_bytes())
+            self.assert_private()
+
+    def test_reopen_tightens_existing_live_files_and_keeps_rows(self):
+        with closing(connect(self.path)) as db:
+            ingest_payload(db, {"data": [{"id": "123", "text": "saved earlier"}]})
+            for path in self.files:
+                path.chmod(0o644)
+            with closing(connect(self.path)) as again:
+                self.assert_private()
+                self.assertEqual(again.execute("SELECT text FROM bookmarks").fetchone()[0], "saved earlier")
+
+    def test_concurrent_first_connections_keep_private_files_and_all_rows(self):
+        start = threading.Barrier(4)
+
+        def write(i):
+            start.wait(timeout=10)
+            with closing(connect(self.path)) as db:
+                ingest_payload(db, {"data": [{"id": str(i), "text": f"private bookmark {i}"}]})
+                self.assert_private()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(write, range(1, 5)))
+        with closing(connect(self.path)) as db:
+            self.assertEqual(counts(db)["bookmarks"], 4)
 
 
 class SchemaMigrationTests(helpers.TempCase):

@@ -67,6 +67,44 @@ class SyncTests(helpers.TempCase):
         self.assertEqual(get_meta(self.db, sync.CHECKPOINT_KEY), "107")
         self.assertEqual(self.db.execute("SELECT count(*) FROM bookmarks").fetchone()[0], 7)
 
+    def assert_partial_page_retries(self, second_page):
+        set_meta(self.db, sync.CHECKPOINT_KEY, "2")
+        sync.ingest_payload(self.db, {"data": [{"id": "2"}]})
+        first = {"data": [{"id": "5"}, {"id": "4"}], "meta": {"next_token": "page2"}}
+        pages = {None: first, "page2": second_page}
+        with helpers.fake_http(x_responder(pages)) as (base, _):
+            with self.assertRaises(sync.SyncError):
+                self.run_sync(base)
+            self.db.rollback()  # only committed pages should survive
+            self.assertEqual(get_meta(self.db, sync.CHECKPOINT_KEY), "2")
+            self.assertEqual([r[0] for r in self.db.execute("SELECT tweet_id FROM bookmarks ORDER BY tweet_id")],
+                             ["2", "4", "5"])
+
+            pages["page2"] = {"data": [{"id": "3"}, {"id": "2"}]}
+            out = self.run_sync(base)
+            self.assertEqual((out["complete"], out["inserted"]), (True, 1))
+            self.assertEqual(get_meta(self.db, sync.CHECKPOINT_KEY), "5")
+            self.assertEqual(self.run_sync(base)["inserted"], 0)
+            self.assertEqual(self.db.execute("SELECT count(*) FROM bookmarks WHERE tweet_id='3'").fetchone()[0], 1)
+
+    def test_errors_only_page_does_not_end_pagination(self):
+        self.assert_partial_page_retries({"errors": [{"title": "Service unavailable"}]})
+
+    def test_tweet_error_takes_precedence_over_checkpoint(self):
+        self.assert_partial_page_retries({"data": [{"id": "2"}],
+                                          "errors": [{"resource_type": "tweet", "resource_id": "3"}]})
+
+    def test_optional_expansion_errors_and_empty_final_page_are_complete(self):
+        first = {"data": [{"id": "5", "author_id": "7", "attachments": {"media_keys": ["m1"]}}],
+                 "errors": [{"resource_type": "user", "resource_id": "7"},
+                            {"resource_type": "media", "resource_id": "m1"}],
+                 "meta": {"next_token": "page2"}}
+        pages = {None: first, "page2": {"meta": {"result_count": 0}}}
+        with helpers.fake_http(x_responder(pages)) as (base, _):
+            out = self.run_sync(base)
+        self.assertEqual((out["complete"], out["inserted"], out["pages"]), (True, 1, 2))
+        self.assertEqual(get_meta(self.db, sync.CHECKPOINT_KEY), "5")
+
     def test_full_ignores_the_checkpoint(self):
         with helpers.fake_http(x_responder(PAGES)) as (base, _):
             self.run_sync(base)

@@ -201,13 +201,25 @@ class OmnigentLauncherTests(unittest.TestCase):
             self.launcher(base)(CARD, "")
         self.assertNotIn("host_id", json.loads(reqs[1]["body"]))
 
-    def test_a_failed_first_message_deletes_the_empty_session(self):
+    def test_server_errors_do_not_prove_the_first_message_was_rejected(self):
         def omnigent(handler, body):
             if handler.path.endswith("/events"):
-                return 503, {"detail": "runner unavailable"}
+                return code, {"detail": "upstream error"}
+            return 200, {"session_id": "s1"}
+
+        for code in (500, 502, 503, 504):
+            with self.subTest(code=code), helpers.fake_http(omnigent) as (base, reqs):
+                out = self.launcher(base, host_id="h", workspace="/w")(CARD, "")
+                self.assertEqual((out["status"], out["ref"]), ("delivery_unknown", "s1"))
+                self.assertEqual([r["method"] for r in reqs], ["POST", "POST"])
+
+    def test_a_rejected_first_message_deletes_the_empty_session(self):
+        def omnigent(handler, body):
+            if handler.path.endswith("/events"):
+                return 422, {"detail": "invalid event"}
             return 200, {"session_id": "s1"}
         with helpers.fake_http(omnigent) as (base, reqs):
-            with self.assertRaisesRegex(LaunchError, "503") as ctx:
+            with self.assertRaisesRegex(LaunchError, "422") as ctx:
                 self.launcher(base, host_id="h", workspace="/w")(CARD, "")
         self.assertNotIn("could not be deleted", str(ctx.exception))
         self.assertEqual([(r["method"], r["path"]) for r in reqs][-1], ("DELETE", "/v1/sessions/s1"))
@@ -217,7 +229,7 @@ class OmnigentLauncherTests(unittest.TestCase):
 
         def omnigent(handler, body):
             if handler.path.endswith("/events"):
-                return 502, {"detail": "restarting"}
+                return 422, {"detail": "invalid event"}
             if handler.command == "DELETE":
                 deletes["n"] += 1
                 if deletes["n"] == 1:
@@ -231,7 +243,7 @@ class OmnigentLauncherTests(unittest.TestCase):
                 cleanup_retries=2,
                 cleanup_backoff=0.0,
             )
-            with self.assertRaisesRegex(LaunchError, "502") as ctx:
+            with self.assertRaisesRegex(LaunchError, "422") as ctx:
                 launcher(CARD, "")
         self.assertNotIn("could not be deleted", str(ctx.exception))
         self.assertEqual(deletes["n"], 2)
@@ -245,7 +257,7 @@ class OmnigentLauncherTests(unittest.TestCase):
 
         def omnigent(handler, body):
             if handler.path.endswith("/events"):
-                return 502, {"detail": "server down"}
+                return 422, {"detail": "invalid event"}
             if handler.command == "DELETE":
                 deletes["n"] += 1
                 return 502, {"detail": "still down"}
@@ -260,7 +272,7 @@ class OmnigentLauncherTests(unittest.TestCase):
             with self.assertRaises(LaunchError) as ctx:
                 launcher(CARD, "")
         self.assertEqual(deletes["n"], 3)
-        self.assertEqual(getattr(ctx.exception, "status", None), 502)
+        self.assertEqual(getattr(ctx.exception, "status", None), 422)
         self.assertIn("s_orphan", str(ctx.exception))
         self.assertIn("could not be deleted", str(ctx.exception))
 
