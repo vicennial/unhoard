@@ -7,6 +7,8 @@ All notable changes to unhoard are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-13
+
 ### Fixed
 - Release the SQLite writer lock before fetching the first bookmark page during sync so concurrent readers/writers are not blocked during X API requests.
 - Create SQLite database, WAL, and SHM files with private `0600` permissions before WAL initialization.
@@ -83,7 +85,8 @@ First release: your agent turns saved X bookmarks into a short queue of tasks, a
   command you choose, or shows it.
 - `uvx unhoard try` shows the page with fictional sample cards and touches none of your data.
 
-[Unreleased]: https://github.com/vicennial/unhoard/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/vicennial/unhoard/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/vicennial/unhoard/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/vicennial/unhoard/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/vicennial/unhoard/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/vicennial/unhoard/compare/v0.1.1...v0.1.2
