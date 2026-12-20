@@ -397,6 +397,74 @@ def relate_argv(plan: dict, sources: list[tuple[str, Path]], mcp_config: str | N
     return final
 
 
+def _json_error_from_object(value: Any) -> str | None:
+    if not isinstance(value, dict):
+        return None
+    parts: list[str] = []
+    subtype = value.get("subtype")
+    if isinstance(subtype, str) and subtype.strip() and subtype.strip().lower() != "success":
+        parts.append(subtype.strip())
+    for key in ("result", "message"):
+        field = value.get(key)
+        if isinstance(field, str) and field.strip():
+            parts.append(field.strip())
+    err = value.get("error")
+    if isinstance(err, str) and err.strip():
+        parts.append(err.strip())
+    elif isinstance(err, dict):
+        msg = err.get("message") or err.get("detail") or err.get("code")
+        if isinstance(msg, str) and msg.strip():
+            parts.append(msg.strip())
+    errs = value.get("errors")
+    if isinstance(errs, list):
+        for item in errs:
+            if isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+            elif isinstance(item, dict):
+                msg = item.get("message") or item.get("detail")
+                if isinstance(msg, str) and msg.strip():
+                    parts.append(msg.strip())
+    deduped: list[str] = []
+    for part in parts:
+        clean = _CONTROL.sub("", " ".join(part.split())).strip()
+        if clean and clean not in deduped:
+            deduped.append(clean)
+    return ": ".join(deduped) if deduped else None
+
+
+def _extract_json_error(text: str) -> str | None:
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError:
+        value = None
+    if isinstance(value, dict):
+        return _json_error_from_object(value)
+    # Handle JSON-lines streams (e.g. `codex exec --json` or `stream-json`): inspect from the end.
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        found = _json_error_from_object(obj)
+        if found:
+            return found
+    return None
+
+
+def _summarize_agent_error(stderr: str, stdout: str, limit: int = 300) -> str:
+    """Extract a readable failure reason from a non-zero agent command, unwrapping JSON CLI envelopes."""
+    raw = (stderr or "").strip() or (stdout or "").strip()
+    if not raw:
+        return ""
+    summary = _extract_json_error(raw)
+    if summary:
+        return _clamp_prose(summary, limit)
+    return raw[:limit].strip()
+
+
 def run_agent(argv: list[str], prompt: str, timeout: int, cwd: str | None = None) -> str:
     """Run the configured command with the prompt on stdin; return its stdout. The command runs in its own
     process group, which is killed on timeout or interruption (agents start MCP servers and shells)."""
@@ -409,7 +477,7 @@ def run_agent(argv: list[str], prompt: str, timeout: int, cwd: str | None = None
     except subprocess.TimeoutExpired as exc:
         raise EnrichmentError(f"agent command timed out after {timeout}s") from exc
     if proc.returncode != 0:
-        raise EnrichmentError(f"agent command exited {proc.returncode}: {(proc.stderr or proc.stdout)[:300].strip()}")
+        raise EnrichmentError(f"agent command exited {proc.returncode}: {_summarize_agent_error(proc.stderr, proc.stdout)}")
     return proc.stdout
 
 

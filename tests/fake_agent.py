@@ -57,6 +57,33 @@ elif mode == "bad-topics":  # a pass-1 answer that fails validation
 elif mode == "fail":
     sys.stderr.write("boom: quota exceeded")
     sys.exit(3)
+elif mode == "fail-envelope":
+    # Simulates `claude -p --output-format json` exiting non-zero with >300 chars of metadata before `result`.
+    payload = {
+        "duration_api_ms": 0,
+        "stop_reason": "stop_sequence",
+        "session_id": "00000000-0000-0000-0000-000000000000",
+        "total_cost_usd": 0,
+        "usage": {
+            "output_tokens_details": {"thinking_tokens": 0},
+            "input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "output_tokens": 0,
+            "server_tool_use": {"web_search_requests": 0, "web_fetch_requests": 0},
+            "padding": "x" * 180,
+        },
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": True,
+        "result": "API rate limit reached, please retry later",
+    }
+    print(json.dumps(payload))
+    sys.exit(1)
+elif mode == "fail-jsonl":
+    print(json.dumps({"type": "thread.started", "thread_id": "t1"}))
+    print(json.dumps({"type": "turn.failed", "error": {"message": "upstream 503 overloaded"}}))
+    sys.exit(1)
 elif mode == "sleep":
     time.sleep(30)
 elif mode == "empty":
