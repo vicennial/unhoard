@@ -182,6 +182,36 @@ class RunAgentTests(unittest.TestCase):
             enrich.run_agent([sys.executable, AGENT, "sleep"], "p", 1)
         self.assertIn("timed out", str(ctx.exception))
 
+    def test_json_envelope_failure_extracts_reason_past_metadata(self):
+        with self.assertRaises(enrich.EnrichmentError) as ctx:
+            enrich.run_agent([sys.executable, AGENT, "fail-envelope"], "p", 10)
+        msg = str(ctx.exception)
+        self.assertIn("exited 1", msg)
+        self.assertIn("error_during_execution", msg)
+        self.assertIn("API rate limit reached, please retry later", msg)
+        self.assertNotIn("duration_api_ms", msg)
+
+    def test_jsonl_stream_failure_extracts_last_error_message(self):
+        with self.assertRaises(enrich.EnrichmentError) as ctx:
+            enrich.run_agent([sys.executable, AGENT, "fail-jsonl"], "p", 10)
+        msg = str(ctx.exception)
+        self.assertIn("exited 1", msg)
+        self.assertIn("upstream 503 overloaded", msg)
+
+    def test_summarize_agent_error_edge_cases(self):
+        # Whitespace-only stderr falls back to stdout JSON envelope.
+        body = json.dumps({"errors": ["token expired", "re-authenticate"]})
+        self.assertEqual(enrich._summarize_agent_error(" \n\t ", body), "token expired: re-authenticate")
+        # Plain text stderr is preserved and bounded.
+        self.assertEqual(enrich._summarize_agent_error("plain error", ""), "plain error")
+        # Non-error JSON object falls back to bounded raw output.
+        self.assertIn("duration_ms", enrich._summarize_agent_error("", json.dumps({"duration_ms": 5})))
+        # Long extracted errors are clamped cleanly.
+        huge = json.dumps({"result": "word " * 120})
+        summary = enrich._summarize_agent_error("", huge, limit=80)
+        self.assertLessEqual(len(summary), 80)
+        self.assertTrue(summary.endswith("..."))
+
 
 class EnrichFlowTests(helpers.TempCase):
     def setUp(self):
